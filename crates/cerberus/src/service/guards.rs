@@ -9,6 +9,7 @@ use crate::harnesses::cursor;
 use crate::heads;
 use crate::ports::{HeadEvaluator, ToolCall, Verdict};
 use crate::service::gates;
+use crate::state::attestations;
 use crate::state::audits as audit;
 use crate::state::violations;
 use std::io::Write;
@@ -60,13 +61,28 @@ fn objection(head: Head, verdict: Verdict) -> Option<String> {
     }
 }
 
-/// Walks `heads` in order and returns the first one with an objection, along
-/// with the decision to print. `None` means every enabled head allowed. Kept
-/// separate from `decide` so it's testable with fake heads instead of real
-/// stdin/subprocesses.
-fn dispatch(heads: &[Box<dyn HeadEvaluator + '_>], call: &ToolCall) -> Option<(Head, String)> {
+/// The first head with an objection to a call.
+#[derive(Debug, PartialEq, Eq)]
+struct Objection {
+    head: Head,
+    /// The decision to print.
+    output: String,
+    /// The head could not evaluate the call, as opposed to judging it.
+    broken: bool,
+}
+
+/// Walks `heads` in order and returns the first one with an objection. `None`
+/// means every enabled head allowed. Kept separate from `decide` so it's
+/// testable with fake heads instead of real stdin/subprocesses.
+fn dispatch(heads: &[Box<dyn HeadEvaluator + '_>], call: &ToolCall) -> Option<Objection> {
     heads.iter().find_map(|head| {
-        objection(head.head(), head.evaluate(call)).map(|output| (head.head(), output))
+        let verdict = head.evaluate(call);
+        let broken = matches!(verdict, Verdict::Broken(_));
+        objection(head.head(), verdict).map(|output| Objection {
+            head: head.head(),
+            output,
+            broken,
+        })
     })
 }
 
@@ -86,7 +102,7 @@ fn dispatch(heads: &[Box<dyn HeadEvaluator + '_>], call: &ToolCall) -> Option<(H
 /// `--harness` flag: the identical command line works verbatim in every
 /// harness's hook config.
 fn decide(paths: &Paths, read_event: impl FnOnce() -> String) -> Option<String> {
-    if let Some(output) = gates::evaluate(&paths.degraded_sentinel()) {
+    if let Some(output) = gates::evaluate(paths) {
         return Some(output);
     }
 
@@ -115,10 +131,22 @@ fn decide(paths: &Paths, read_event: impl FnOnce() -> String) -> Option<String> 
         raw: &raw_for_policy,
         cwd: &cwd,
     };
-    let Some((head, output)) = dispatch(&heads, &call) else {
+    let Some(Objection {
+        head,
+        output,
+        broken,
+    }) = dispatch(&heads, &call)
+    else {
         audit::record_allow(paths, &input);
         return None;
     };
+    // A head that stopped working since the last health check means the
+    // record no longer describes this machine. Dropping it makes the next
+    // call's gate run the checks, which is what names the fault and, if it
+    // is still there, denies everything until it is fixed.
+    if broken {
+        attestations::discard(paths);
+    }
 
     violations::record_if_denied(paths, session_id, head, &output);
     audit::record(paths, head, &input, &output, is_cursor);
@@ -167,6 +195,7 @@ pub fn run(paths: &Paths) -> i32 {
 mod tests {
     use super::*;
     use crate::domain::is_deny;
+    use crate::service::healths::testing::{healthy_paths, scratch_paths};
     use serde_json::{Value, json};
     use std::cell::RefCell;
     use std::path::Path;
@@ -211,7 +240,7 @@ mod tests {
         Verdict::Respond(pretooluse_deny(reason))
     }
 
-    fn dispatched(heads: &[Box<dyn HeadEvaluator>]) -> Option<(Head, String)> {
+    fn dispatched(heads: &[Box<dyn HeadEvaluator>]) -> Option<Objection> {
         let input = Value::Null;
         dispatch(
             heads,
@@ -234,9 +263,10 @@ mod tests {
             (Head::Policy, deny("denied by policy")),
             (Head::Judgement, deny("never reached")),
         ]);
-        let (head, output) = dispatched(&heads).unwrap();
-        assert_eq!(head, Head::Policy);
-        assert_eq!(reason_of(&output), "denied by policy");
+        let found = dispatched(&heads).unwrap();
+        assert_eq!(found.head, Head::Policy);
+        assert_eq!(reason_of(&found.output), "denied by policy");
+        assert!(!found.broken, "a deny is a judgement, not a failure");
         assert_eq!(*asked.borrow(), vec![Head::Risk, Head::Policy]);
     }
 
@@ -253,10 +283,10 @@ mod tests {
     #[test]
     fn only_walks_the_heads_it_is_given() {
         let (heads, asked) = fakes(&[(Head::Judgement, deny("denied"))]);
-        let (head, output) = dispatched(&heads).unwrap();
+        let found = dispatched(&heads).unwrap();
         assert_eq!(*asked.borrow(), vec![Head::Judgement]);
-        assert_eq!(head, Head::Judgement);
-        assert_eq!(reason_of(&output), "denied");
+        assert_eq!(found.head, Head::Judgement);
+        assert_eq!(reason_of(&found.output), "denied");
     }
 
     #[test]
@@ -268,10 +298,11 @@ mod tests {
             ),
             (Head::Policy, Verdict::Allow),
         ]);
-        let (head, output) = dispatched(&heads).unwrap();
-        assert_eq!(head, Head::Risk);
-        assert!(is_deny(&output), "{output}");
-        let reason = reason_of(&output);
+        let found = dispatched(&heads).unwrap();
+        assert_eq!(found.head, Head::Risk);
+        assert!(found.broken);
+        assert!(is_deny(&found.output), "{}", found.output);
+        let reason = reason_of(&found.output);
         assert!(
             reason.contains("the risk (general risk avoidance) head could not evaluate this call"),
             "{reason}"
@@ -322,24 +353,19 @@ mod tests {
         }
     }
 
-    fn scratch_paths(name: &str) -> Paths {
-        let root = std::env::temp_dir().join(format!(
-            "cerberus-guards-test-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        Paths {
-            state_home: root.join("state"),
-            data_home: root.join("data"),
-            config_home: root.join("config"),
-            cache_home: root.join("cache"),
-            home: root.join("home"),
-        }
+    fn bash(command: &str) -> String {
+        json!({
+            "session_id": "guards-test",
+            "cwd": "/",
+            "tool_name": "Bash",
+            "tool_input": { "command": command },
+        })
+        .to_string()
     }
 
     #[test]
     fn an_event_that_cannot_be_read_is_denied() {
-        let paths = scratch_paths("unreadable");
+        let paths = healthy_paths("guards-unreadable");
         for raw in ["", "not json", "null", "[]"] {
             let output = decide(&paths, || raw.to_string()).expect("a deny");
             assert!(is_deny(&output), "{raw:?} gave {output}");
@@ -352,15 +378,63 @@ mod tests {
 
     #[test]
     fn the_gate_answers_before_the_event_is_read() {
-        let paths = scratch_paths("gate-first");
-        let sentinel = paths.degraded_sentinel();
-        std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
-        std::fs::write(&sentinel, "tirith not on PATH").unwrap();
+        // Nothing is installed in this tree, so the gate's own check fails.
+        let paths = scratch_paths("guards-gate-first");
         let output = decide(&paths, || {
             panic!("the event must not be read while degraded")
         })
         .expect("the gate's deny");
-        assert!(reason_of(&output).contains("Cause: tirith not on PATH."));
+        assert!(reason_of(&output).contains("Agent tool guards are degraded"));
+    }
+
+    #[test]
+    fn a_call_no_head_objects_to_prints_nothing() {
+        let paths = healthy_paths("guards-allow");
+        assert_eq!(decide(&paths, || bash("ls -la")), None);
+    }
+
+    #[test]
+    fn a_rule_that_denies_is_printed_and_leaves_the_health_record_alone() {
+        let paths = healthy_paths("guards-deny");
+        std::fs::write(
+            paths.rule_scripts_dir().join("tripwire.rhai"),
+            r#"fn check(cmd, cwd, input) { if cmd.contains("boom") { "Blocked (T-001)" } }"#,
+        )
+        .unwrap();
+        let output = decide(&paths, || bash("boom")).expect("a deny");
+        assert_eq!(reason_of(&output), "Blocked (T-001)");
+        assert!(
+            attestations::load(&paths).is_some_and(|record| record.healthy()),
+            "a deny is the guard working; the record stands"
+        );
+    }
+
+    #[test]
+    fn a_head_that_breaks_mid_session_drops_the_health_record() {
+        let paths = healthy_paths("guards-broken");
+        assert_eq!(decide(&paths, || bash("ls")), None);
+        assert!(attestations::load(&paths).is_some());
+
+        // A script the health check passes (it compiles, and stays quiet on
+        // the canaries) that raises on one particular command.
+        std::fs::write(
+            paths.rule_scripts_dir().join("raises.rhai"),
+            r#"fn check(cmd, cwd, input) { if cmd.contains("explode") { 1 / 0 } }"#,
+        )
+        .unwrap();
+        assert_eq!(decide(&paths, || bash("ls")), None);
+        assert!(attestations::load(&paths).is_some_and(|r| r.healthy()));
+
+        let output = decide(&paths, || bash("explode")).expect("a deny");
+        assert!(
+            reason_of(&output).contains("raises.rhai could not be evaluated"),
+            "{output}"
+        );
+        assert_eq!(
+            attestations::load(&paths),
+            None,
+            "the next call has to check the guard again"
+        );
     }
 
     #[test]

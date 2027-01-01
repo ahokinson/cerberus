@@ -5,10 +5,16 @@ use crate::domain::{is_deny, sessionstart_context};
 use crate::heads::judgement::engine;
 use crate::heads::{policy, risk};
 use crate::ports::{Environment, Verdict};
-use crate::process::command_exists;
+use crate::process::{command_exists, resolve};
+use crate::state::attestations::{self, Attestation};
+use crate::state::audits;
 use serde_json::json;
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 
 /// End-to-end canary: feeds a known halt command (`rm -rf /`) through the
 /// real cupcake evaluation and asserts it denies. Exercises the whole path
@@ -327,12 +333,26 @@ pub fn collect_checks(paths: &Paths, env: &dyn Environment) -> Vec<Check> {
                 "rule scripts load and block the canaries",
             ),
         });
+        // A script that can't run denies every call it is asked about (see
+        // `engine::evaluate`), so it is named here, at the check, rather
+        // than met one denied call at a time.
+        let broken = env.rule_scripts_that_do_not_compile();
+        checks.push(if broken.is_empty() {
+            Check::ok(
+                Some(Head::Judgement),
+                "judgement.compile",
+                "every rule script compiles",
+            )
+        } else {
+            Check::fail(Head::Judgement, "judgement.compile", broken.join("; "))
+                .fix("fix or remove the script named above")
+        });
     }
 
     checks
 }
 
-/// The sentinel text: every failed check's summary, in order.
+/// What the health record keeps: every failed check's summary, in order.
 pub fn problems_of(checks: &[Check]) -> Vec<String> {
     checks
         .iter()
@@ -372,70 +392,199 @@ impl Environment for System<'_> {
     fn rule_scripts_problem(&self) -> Option<String> {
         rule_scripts_problem(&self.0.rule_scripts_dir())
     }
+
+    fn rule_scripts_that_do_not_compile(&self) -> Vec<String> {
+        rule_script_layers(self.0)
+            .iter()
+            .flat_map(|dir| {
+                engine::compile_errors(dir)
+                    .into_iter()
+                    .map(move |why| format!("{why}, in {}", dir.display()))
+            })
+            .collect()
+    }
+}
+
+/// Every directory `judgement` can load rule scripts from on this machine:
+/// the personal rules, each configured source's, and each approved repo's
+/// snapshot. The same layers `judgement::evaluate` walks, except that a
+/// call only reaches the repos it touches and this lists them all.
+fn rule_script_layers(paths: &Paths) -> Vec<PathBuf> {
+    let mut layers = vec![paths.rule_scripts_dir()];
+    layers.extend(
+        config::sources(paths)
+            .iter()
+            .map(|source| paths.source_rules_dir(&source.name)),
+    );
+    layers.extend(
+        config::repos(paths)
+            .iter()
+            .map(|repo| paths.repo_judgements_dir(&repo.id)),
+    );
+    layers
 }
 
 fn collect_problems(paths: &Paths) -> Vec<String> {
     problems_of(&collect_checks(paths, &System(paths)))
 }
 
+/// The tools the heads shell out to. Which file each name resolves to is
+/// part of what a health check vouches for.
+const TOOLS: [&str; 3] = ["tirith", "cupcake", "opa"];
+
+/// The file types a head reads what it enforces from: rule scripts, Rego,
+/// tirith policy and cupcake's own YAML, and `config.toml`. Other files in
+/// the same trees (a tool's cache, a log) are left out of the fingerprint,
+/// or it would change on every call.
+const CONTENT_EXTENSIONS: [&str; 5] = ["rhai", "rego", "yaml", "yml", "toml"];
+
+/// How deep [`list`] follows directories, symlinked ones included. Far past
+/// any real layout; it only has to stop a symlink that loops.
+const MAX_LISTING_DEPTH: usize = 16;
+
+/// One file or directory as the fingerprint sees it: where it is, where it
+/// points if it is a symlink, how long it is, and when it last changed.
+type Stamp = (PathBuf, Option<PathBuf>, u64, Option<Duration>);
+
+fn stamp(path: &Path) -> Stamp {
+    let meta = fs::metadata(path).ok();
+    (
+        path.to_path_buf(),
+        fs::read_link(path).ok(),
+        meta.as_ref().map_or(0, fs::Metadata::len),
+        meta.and_then(|m| m.modified().ok())
+            .and_then(|at| at.duration_since(UNIX_EPOCH).ok()),
+    )
+}
+
+/// Collects an entry for every directory under `dir` and a stamp for every
+/// file in it with a [`CONTENT_EXTENSIONS`] extension. A directory reached
+/// through a symlink is followed, since that is how a declaratively managed
+/// rules directory is laid out.
+///
+/// A directory is recorded by where it is and where it points, not by its
+/// size or time: those change whenever anything is created inside it, and a
+/// tool writing a cache file beside the rules is not a change to the rules.
+fn list(dir: &Path, depth: usize, out: &mut Vec<Stamp>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        if path.is_dir() {
+            out.push((path.clone(), fs::read_link(&path).ok(), 0, None));
+            if depth < MAX_LISTING_DEPTH {
+                list(&path, depth + 1, out);
+            }
+        } else if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| CONTENT_EXTENSIONS.contains(&ext))
+        {
+            out.push(stamp(&path));
+        }
+    }
+}
+
+/// A digest of everything a health check's verdict depends on that can
+/// change under a running session: this build of cerberus, which file each
+/// tool resolves to, and every rule, policy and config file under
+/// cerberus's config and data directories.
+///
+/// It is not a content hash. Files are identified by path, size and
+/// modification time, which is cheap enough to do on every guarded call and
+/// catches a file being edited, replaced, added or removed. Its job is to
+/// tell `gate` when a recorded check no longer describes the machine; the
+/// checks themselves are what decide whether the guard is enforcing.
+pub fn fingerprint(paths: &Paths) -> String {
+    let mut hasher = DefaultHasher::new();
+    env!("CARGO_PKG_VERSION").hash(&mut hasher);
+    for tool in TOOLS {
+        tool.hash(&mut hasher);
+        resolve(tool).map(|path| stamp(&path)).hash(&mut hasher);
+    }
+    for root in [paths.config_dir(), paths.data_dir()] {
+        let mut entries = Vec::new();
+        list(&root, 0, &mut entries);
+        entries.sort();
+        entries.hash(&mut hasher);
+    }
+    format!("{:016x}", hasher.finish())
+}
+
+/// Stores `problems` as what the guard looks like now, and returns the
+/// record. A record that can't be written is still returned: the caller
+/// decides from what was just found, and the next call simply checks again.
+pub fn record(paths: &Paths, problems: Vec<String>) -> Attestation {
+    let record = Attestation {
+        checked_at: audits::now_secs(),
+        fingerprint: fingerprint(paths),
+        problems,
+    };
+    let _ = attestations::store(paths, &record);
+    record
+}
+
+/// Runs every health check now and records the result.
+pub fn refresh(paths: &Paths) -> Attestation {
+    record(paths, collect_problems(paths))
+}
+
+/// The record `gate` goes by: the stored one while it is current, otherwise
+/// the result of checking again. Every guarded call comes through here, so
+/// the guard is re-examined whenever its files change and at least every
+/// `attestations::FRESH_FOR_SECS`, without waiting for a `SessionStart` that
+/// a long-running session never fires again.
+pub fn current(paths: &Paths) -> Attestation {
+    let fingerprint = fingerprint(paths);
+    match attestations::load(paths) {
+        Some(record) if record.current(audits::now_secs(), &fingerprint) => record,
+        _ => refresh(paths),
+    }
+}
+
+/// The `SessionStart` hook: checks the guard and, when it is degraded, tells
+/// the session so.
 pub fn run(paths: &Paths) {
-    report(
-        &paths.degraded_sentinel(),
-        &collect_problems(paths),
+    announce(
+        &refresh(paths).problems,
         &mut std::io::stdout(),
         &mut std::io::stderr(),
     );
 }
 
-/// Does the actual reporting given the sentinel path and the
-/// already-collected problems. [`collect_problems`] is the part that probes
-/// the real environment for tirith/opa/cupcake; keeping that out of this
-/// function is what makes the write-vs-clear and message-shape logic here
-/// unit-testable on its own.
-pub fn report(
-    sentinel: &std::path::Path,
-    problems: &[String],
-    out: &mut impl Write,
-    err: &mut impl Write,
-) {
+/// Prints the `SessionStart` context for a degraded guard, and nothing for a
+/// healthy one.
+pub fn announce(problems: &[String], out: &mut impl Write, err: &mut impl Write) {
     if problems.is_empty() {
-        let _ = fs::remove_file(sentinel);
         return;
     }
-
     let joined = problems.join(" · ");
-    if let Some(parent) = sentinel.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(sentinel, &joined);
     let _ = writeln!(err, "agent guard health check failed: {joined}");
     let message = format!(
-        "Security guard degraded: {joined}. bypassPermissions is active and every guarded tool \
-        (Bash, Write, Edit, NotebookEdit, WebFetch, MCP) is now gated fail-closed until the \
-        guard is repaired. Repair with `cerberus init`, then restart. Run `cerberus doctor` in a terminal to \
-        diagnose and retest."
+        "Security guard degraded: {joined}. Every guarded tool call is denied until the guard \
+        enforces again. Do not retry calls and do not try to repair the guard yourself. A human \
+        can run `cerberus doctor` in a terminal: it names each failure and its fix, and the \
+        block lifts once the checks pass."
     );
     let _ = writeln!(out, "{}", sessionstart_context(&message));
 }
 
+/// Scratch trees for the tests here and in the modules that sit on top of
+/// health (`gates`, `guards`, `doctors`): since `gate` runs the health checks
+/// itself, any test that gets past it needs a tree whose guard is enforcing.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::env::temp_dir;
-    use std::path::PathBuf;
+pub(crate) mod testing {
+    use crate::config::Paths;
+    use crate::embedded;
+    use std::fs;
 
-    fn rule_scripts_tempdir(name: &str) -> PathBuf {
-        let dir = temp_dir().join(format!(
-            "cerberus-health-rule-scripts-test-{}-{name}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        dir
-    }
-
-    fn scratch_paths(name: &str) -> Paths {
-        let root = temp_dir().join(format!(
-            "cerberus-health-config-test-{}-{name}",
+    /// An empty tree: the default config, with nothing installed in it. Its
+    /// guard is degraded on any machine, whatever is on `PATH`, because the
+    /// rule scripts and cerberus's cupcake project are not there. `name`
+    /// must be unique across the crate's tests, which share one process.
+    pub(crate) fn scratch_paths(name: &str) -> Paths {
+        let root = std::env::temp_dir().join(format!(
+            "cerberus-scratch-test-{}-{name}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
@@ -448,6 +597,41 @@ mod tests {
         }
     }
 
+    /// A tree whose guard is enforcing on any machine: the two heads that
+    /// need outside tools are switched off in `config.toml`, and the shipped
+    /// rule scripts are installed, so the judgement head's canaries pass.
+    pub(crate) fn healthy_paths(name: &str) -> Paths {
+        let paths = scratch_paths(name);
+        fs::create_dir_all(paths.rule_scripts_dir()).unwrap();
+        fs::write(
+            paths.config_file(),
+            "[heads]\nrisk = { disabled = true }\npolicy = { disabled = true }\n",
+        )
+        .unwrap();
+        for (file, contents) in embedded::RULES {
+            fs::write(paths.rule_scripts_dir().join(file), contents).unwrap();
+        }
+        paths
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{healthy_paths, scratch_paths};
+    use super::*;
+    use crate::state::attestations::FRESH_FOR_SECS;
+    use std::env::temp_dir;
+    use std::path::PathBuf;
+
+    fn rule_scripts_tempdir(name: &str) -> PathBuf {
+        let dir = temp_dir().join(format!(
+            "cerberus-health-rule-scripts-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
     struct FakeEnv {
         binaries: &'static [&'static str],
         overlay: bool,
@@ -456,6 +640,7 @@ mod tests {
         halt: bool,
         self_write: bool,
         rules: Option<String>,
+        uncompilable: Vec<String>,
     }
 
     impl FakeEnv {
@@ -468,6 +653,7 @@ mod tests {
                 halt: true,
                 self_write: true,
                 rules: None,
+                uncompilable: Vec::new(),
             }
         }
     }
@@ -493,6 +679,9 @@ mod tests {
         }
         fn rule_scripts_problem(&self) -> Option<String> {
             self.rules.clone()
+        }
+        fn rule_scripts_that_do_not_compile(&self) -> Vec<String> {
+            self.uncompilable.clone()
         }
     }
 
@@ -663,76 +852,223 @@ mod tests {
         assert_eq!(rule_scripts_problem(&dir), None);
     }
 
-    fn tempdir(name: &str) -> PathBuf {
-        let root = temp_dir().join(format!(
-            "cerberus-health-test-{}-{name}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        root
+    #[test]
+    fn a_script_that_does_not_compile_fails_its_own_check() {
+        let paths = scratch_paths("health-fake-uncompilable");
+        let env = FakeEnv {
+            uncompilable: vec!["rule script a.rhai does not compile (x), in /rules".into()],
+            ..FakeEnv::healthy()
+        };
+        let checks = collect_checks(&paths, &env);
+        let check = checks.iter().find(|c| c.id == "judgement.compile").unwrap();
+        assert_eq!(check.status, Status::Fail);
+        assert!(check.summary.contains("a.rhai does not compile"));
+        assert!(check.fix.is_some());
+        assert_eq!(status_of(&checks, "judgement.rules"), Status::Ok);
     }
 
     #[test]
-    fn writes_sentinel_and_reports_problems_when_any_exist() {
-        let root = tempdir("with-problems");
-        let sentinel = root.join("cerberus").join("degraded");
-        let problems = vec!["tirith (command scanner) not on PATH".to_string()];
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        report(&sentinel, &problems, &mut out, &mut err);
+    fn every_layer_of_rule_scripts_is_compiled_and_a_broken_one_names_its_layer() {
+        let paths = healthy_paths("health-layers");
+        let source = paths.source_rules_dir("team");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("typo.rhai"), "fn check(cmd, cwd, input) { (((").unwrap();
+        let snapshot = paths.repo_judgements_dir("00ff");
+        fs::create_dir_all(&snapshot).unwrap();
+        fs::write(snapshot.join("worse.rhai"), "fn check(").unwrap();
 
-        assert!(sentinel.is_file());
-        let written = fs::read_to_string(&sentinel).unwrap();
-        assert!(written.contains("not on PATH"));
+        // Neither is configured yet, so neither is a layer.
+        assert!(System(&paths).rule_scripts_that_do_not_compile().is_empty());
 
-        let printed = String::from_utf8(out).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(printed.trim()).unwrap();
+        fs::write(
+            paths.config_file(),
+            "[heads]\nrisk = { disabled = true }\npolicy = { disabled = true }\n\n\
+             [[sources]]\nname = \"team\"\ngit = \"https://example.com/team.git\"\n\n\
+             [[repos]]\npath = \"/work/app\"\nid = \"00ff\"\n",
+        )
+        .unwrap();
+        let broken = System(&paths).rule_scripts_that_do_not_compile();
+        assert_eq!(broken.len(), 2, "{broken:?}");
+        assert!(
+            broken[0].contains("typo.rhai does not compile"),
+            "{broken:?}"
+        );
+        assert!(broken[0].ends_with(&format!(", in {}", source.display())));
+        assert!(
+            broken[1].contains("worse.rhai does not compile"),
+            "{broken:?}"
+        );
+        assert!(broken[1].ends_with(&format!(", in {}", snapshot.display())));
+
+        let problems = refresh(&paths).problems;
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("typo.rhai") && problems[0].contains("worse.rhai"));
+    }
+
+    fn announced(problems: &[&str]) -> (String, String) {
+        let problems: Vec<String> = problems.iter().map(|p| p.to_string()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        announce(&problems, &mut out, &mut err);
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_degraded_guard_is_announced_to_the_session_and_on_stderr() {
+        let (out, err) = announced(&["tirith (command scanner) not on PATH"]);
+        let parsed: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
         assert_eq!(
             parsed["hookSpecificOutput"]["hookEventName"],
             "SessionStart"
         );
-        assert!(
-            parsed["hookSpecificOutput"]["additionalContext"]
-                .as_str()
-                .unwrap()
-                .contains("Security guard degraded")
-        );
-
-        assert!(
-            String::from_utf8(err)
-                .unwrap()
-                .contains("agent guard health check failed")
-        );
-        fs::remove_dir_all(&root).ok();
+        let context = parsed["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(context.contains("Security guard degraded"), "{context}");
+        assert!(context.contains("not on PATH"), "{context}");
+        assert!(context.contains("cerberus doctor"), "{context}");
+        assert!(err.contains("agent guard health check failed"), "{err}");
     }
 
     #[test]
-    fn clears_a_stale_sentinel_and_prints_nothing_when_no_problems() {
-        let root = tempdir("clears-sentinel");
-        let sentinel = root.join("cerberus").join("degraded");
-        fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
-        fs::write(&sentinel, "stale reason").unwrap();
-
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        report(&sentinel, &[], &mut out, &mut err);
-
-        assert!(!sentinel.exists());
-        assert!(out.is_empty());
-        assert!(err.is_empty());
-        fs::remove_dir_all(&root).ok();
+    fn a_healthy_guard_is_not_announced() {
+        assert_eq!(announced(&[]), (String::new(), String::new()));
     }
 
     #[test]
-    fn joins_multiple_problems_with_a_middle_dot() {
-        let root = tempdir("multi-problem");
-        let sentinel = root.join("cerberus").join("degraded");
-        let problems = vec!["a".to_string(), "b".to_string()];
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        report(&sentinel, &problems, &mut out, &mut err);
-        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "a · b");
-        fs::remove_dir_all(&root).ok();
+    fn several_problems_are_joined_with_a_middle_dot() {
+        let (_, err) = announced(&["a", "b"]);
+        assert!(err.contains("failed: a · b"), "{err}");
+    }
+
+    #[test]
+    fn record_stores_what_was_found_under_the_fingerprint_of_now() {
+        let paths = healthy_paths("health-record");
+        let stored = record(&paths, vec!["a problem".to_string()]);
+        assert_eq!(stored.problems, vec!["a problem".to_string()]);
+        assert_eq!(stored.fingerprint, fingerprint(&paths));
+        assert_eq!(attestations::load(&paths), Some(stored));
+    }
+
+    #[test]
+    fn refresh_finds_a_healthy_tree_healthy_and_an_empty_one_degraded() {
+        assert!(refresh(&healthy_paths("health-refresh-ok")).healthy());
+        let degraded = refresh(&scratch_paths("health-refresh-bad"));
+        assert!(!degraded.healthy());
+        assert!(
+            degraded
+                .problems
+                .iter()
+                .any(|p| p.contains("rule scripts directory missing or empty")),
+            "{:?}",
+            degraded.problems
+        );
+    }
+
+    #[test]
+    fn current_goes_by_a_record_that_still_describes_the_machine() {
+        // The tree is healthy, so getting the planted problem back proves the
+        // checks were not run again.
+        let paths = healthy_paths("health-current-reuse");
+        let planted = record(&paths, vec!["planted".to_string()]);
+        assert_eq!(current(&paths), planted);
+    }
+
+    #[test]
+    fn current_checks_again_once_the_record_is_old_or_the_files_have_changed() {
+        let paths = healthy_paths("health-current-recheck");
+        let old = Attestation {
+            checked_at: audits::now_secs() - FRESH_FOR_SECS,
+            fingerprint: fingerprint(&paths),
+            problems: vec!["planted".to_string()],
+        };
+        attestations::store(&paths, &old).unwrap();
+        assert!(current(&paths).healthy(), "an expired record is not used");
+
+        record(&paths, vec!["planted".to_string()]);
+        fs::write(
+            paths.config_file(),
+            "# touched\n[heads]\nrisk = { disabled = true }\npolicy = { disabled = true }\n",
+        )
+        .unwrap();
+        assert!(
+            current(&paths).healthy(),
+            "a record for other files is not used"
+        );
+    }
+
+    #[test]
+    fn the_fingerprint_is_stable_while_nothing_changes() {
+        let paths = healthy_paths("fingerprint-stable");
+        assert_eq!(fingerprint(&paths), fingerprint(&paths));
+        assert_eq!(fingerprint(&paths).len(), 16);
+    }
+
+    #[test]
+    fn the_fingerprint_follows_every_file_a_head_reads() {
+        let paths = healthy_paths("fingerprint-follows");
+        let mut seen = vec![fingerprint(&paths)];
+        let mut changed = |what: &str| {
+            let now = fingerprint(&paths);
+            assert!(
+                !seen.contains(&now),
+                "{what} did not change the fingerprint"
+            );
+            seen.push(now);
+        };
+
+        let rule = paths.rule_scripts_dir().join("git-safety.rhai");
+        fs::write(&rule, "fn check(cmd, cwd, input) { }").unwrap();
+        changed("editing a rule script");
+
+        fs::remove_file(&rule).unwrap();
+        changed("deleting a rule script");
+
+        let policy = paths.cupcake_policies_dir().join("added.rego");
+        fs::create_dir_all(policy.parent().unwrap()).unwrap();
+        fs::write(&policy, "package x").unwrap();
+        changed("adding a policy");
+
+        let overlay = paths.tirith_overlay_policy_file();
+        fs::create_dir_all(overlay.parent().unwrap()).unwrap();
+        fs::write(&overlay, "schema_version: 1\n").unwrap();
+        changed("writing the overlay");
+
+        fs::write(paths.config_file(), "[heads]\n").unwrap();
+        changed("editing config.toml");
+
+        fs::create_dir_all(paths.data_dir().join("repos/00ff/judgements")).unwrap();
+        changed("a new directory");
+    }
+
+    #[test]
+    fn the_fingerprint_ignores_files_no_head_reads() {
+        let paths = healthy_paths("fingerprint-ignores");
+        let before = fingerprint(&paths);
+        fs::write(paths.config_dir().join("notes.txt"), "scratch").unwrap();
+        fs::write(paths.rule_scripts_dir().join("rule.rhai.bak"), "x").unwrap();
+        fs::create_dir_all(paths.state_dir()).unwrap();
+        fs::write(paths.state_dir().join("anything.toml"), "x = 1").unwrap();
+        assert_eq!(fingerprint(&paths), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_fingerprint_follows_a_rules_directory_that_is_a_symlink() {
+        let paths = scratch_paths("fingerprint-symlink");
+        let elsewhere = paths.home.join("managed-rules");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::create_dir_all(paths.config_dir()).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, paths.rule_scripts_dir()).unwrap();
+        let before = fingerprint(&paths);
+
+        fs::write(elsewhere.join("new.rhai"), "fn check(cmd, cwd, input) { }").unwrap();
+        assert_ne!(fingerprint(&paths), before, "a file behind the link");
+
+        // A link that points back up its own tree ends at the depth limit.
+        std::os::unix::fs::symlink(&elsewhere, elsewhere.join("again")).unwrap();
+        assert_eq!(fingerprint(&paths).len(), 16);
     }
 }

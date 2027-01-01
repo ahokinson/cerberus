@@ -4,61 +4,38 @@ use crate::domain::{Check, Status};
 use crate::harnesses;
 use crate::repos;
 use crate::service::healths;
+use crate::state::attestations::{self, Attestation};
+use crate::state::audits::now_secs;
 use serde_json::json;
-use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::time::SystemTime;
 
 /// `cerberus doctor`: diagnose why the guards are (or would be) degraded,
 /// then retest.
 ///
 /// It runs every health probe, prints each outcome with the exact fix, and
-/// hands the result to [`healths::report`], the same code SessionStart uses.
-/// That is the only thing that ever clears the sentinel, and it only does so
-/// when every probe passes. There is deliberately no way to remove the
-/// sentinel without the guards enforcing (see SECURITY.md).
+/// records the result with [`healths::record`], the same record the gate
+/// goes by. That record says "healthy" only when every probe passed, and
+/// nothing else writes one. There is deliberately no way to make the gate
+/// allow without the guards enforcing (see SECURITY.md).
 ///
 /// A human runs this in a terminal: while degraded, `gate` blocks the agent's
 /// own Bash tool.
 pub fn run(paths: &Paths, json: bool) -> i32 {
-    let sentinel = paths.degraded_sentinel();
-    let before = sentinel_state(&sentinel);
+    let before = attestations::load(paths);
 
     let mut checks = healths::collect_checks(paths, &healths::System(paths));
     checks.extend(extra_checks(paths));
     let problems = healths::problems_of(&checks);
-
-    // Same write-or-clear logic as SessionStart. Its stdout is the hook JSON,
-    // which belongs to the harness, not to a person at a terminal.
-    healths::report(
-        &sentinel,
-        &problems,
-        &mut std::io::sink(),
-        &mut std::io::sink(),
-    );
+    healths::record(paths, problems.clone());
 
     let mut out = std::io::stdout();
     if json {
-        render_json(&before, &checks, &problems, &mut out);
+        render_json(&before, now_secs(), &checks, &problems, &mut out);
     } else {
-        render(&before, &checks, &problems, &mut out);
+        render(&before, now_secs(), &checks, &problems, &mut out);
     }
     i32::from(!problems.is_empty())
-}
-
-/// What the sentinel looked like before this run.
-fn sentinel_state(sentinel: &Path) -> Option<(String, Option<u64>)> {
-    if !sentinel.is_file() {
-        return None;
-    }
-    let reason = fs::read_to_string(sentinel).unwrap_or_default();
-    let age = fs::metadata(sentinel)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .map(|d| d.as_secs());
-    Some((reason.trim().to_string(), age))
 }
 
 fn human_age(secs: u64) -> String {
@@ -158,21 +135,31 @@ fn tag(status: Status) -> &'static str {
     }
 }
 
+/// `before` is the health record as it stood when `doctor` started, `now` the
+/// time it is read against.
 fn render(
-    before: &Option<(String, Option<u64>)>,
+    before: &Option<Attestation>,
+    now: u64,
     checks: &[Check],
     problems: &[String],
     out: &mut impl Write,
 ) {
     match before {
-        Some((reason, age)) => {
-            let when = age
-                .map(|a| format!(" (set {})", human_age(a)))
-                .unwrap_or_default();
-            let _ = writeln!(out, "sentinel: PRESENT{when}\n  recorded: {reason}\n");
+        Some(record) => {
+            let state = if record.healthy() {
+                "healthy"
+            } else {
+                "DEGRADED"
+            };
+            let when = human_age(now.saturating_sub(record.checked_at));
+            let _ = writeln!(out, "health record: {state} (checked {when})");
+            for problem in &record.problems {
+                let _ = writeln!(out, "  recorded: {problem}");
+            }
+            let _ = writeln!(out);
         }
         None => {
-            let _ = writeln!(out, "sentinel: absent\n");
+            let _ = writeln!(out, "health record: none\n");
         }
     }
 
@@ -196,32 +183,25 @@ fn render(
 
     let _ = writeln!(out);
     if problems.is_empty() {
-        let note = if before.is_some() {
-            "sentinel cleared"
-        } else {
-            "sentinel not set"
-        };
         let _ = writeln!(
             out,
-            "All guards enforcing; {note}. Restart the agent session."
+            "All guards enforcing; the health record says so. The gate lets the next tool call \
+            through without a restart."
         );
     } else {
         let _ = writeln!(
             out,
-            "Still degraded ({} problem{}); sentinel {}. Fix the above, then run `cerberus doctor` again.",
+            "Still degraded ({} problem{}); the health record says so. Fix the above, then run \
+            `cerberus doctor` again.",
             problems.len(),
             if problems.len() == 1 { "" } else { "s" },
-            if before.is_some() {
-                "kept, reason refreshed"
-            } else {
-                "written"
-            },
         );
     }
 }
 
 fn render_json(
-    before: &Option<(String, Option<u64>)>,
+    before: &Option<Attestation>,
+    now: u64,
     checks: &[Check],
     problems: &[String],
     out: &mut impl Write,
@@ -234,9 +214,10 @@ fn render_json(
     };
     let value = json!({
         "healthy": problems.is_empty(),
-        "sentinel_before": before.as_ref().map(|(reason, age)| json!({
-            "reason": reason,
-            "age_seconds": age,
+        "before": before.as_ref().map(|record| json!({
+            "healthy": record.healthy(),
+            "problems": record.problems,
+            "age_seconds": now.saturating_sub(record.checked_at),
         })),
         "checks": checks.iter().map(|c| json!({
             "id": c.id,
@@ -255,10 +236,21 @@ mod tests {
     use super::*;
     use crate::domain::Head;
 
-    fn rendered(before: Option<(String, Option<u64>)>, checks: &[Check]) -> String {
+    const NOW: u64 = 1_000_000;
+
+    /// A record checked `age` seconds before [`NOW`].
+    fn record(age: u64, problems: &[&str]) -> Attestation {
+        Attestation {
+            checked_at: NOW - age,
+            fingerprint: "f".to_string(),
+            problems: problems.iter().map(|p| p.to_string()).collect(),
+        }
+    }
+
+    fn rendered(before: Option<Attestation>, checks: &[Check]) -> String {
         let problems = healths::problems_of(checks);
         let mut out = Vec::new();
-        render(&before, checks, &problems, &mut out);
+        render(&before, NOW, checks, &problems, &mut out);
         String::from_utf8(out).unwrap()
     }
 
@@ -279,21 +271,37 @@ mod tests {
 
     #[test]
     fn render_shows_each_failure_with_its_fix_and_says_still_degraded() {
-        let text = rendered(Some(("old reason".into(), Some(120))), &failing());
-        assert!(text.contains("sentinel: PRESENT (set 2m ago)"), "{text}");
+        let before = record(120, &["old reason", "another"]);
+        let text = rendered(Some(before), &failing());
+        assert!(
+            text.contains("health record: DEGRADED (checked 2m ago)"),
+            "{text}"
+        );
+        assert!(text.contains("  recorded: old reason\n"), "{text}");
+        assert!(text.contains("  recorded: another\n"), "{text}");
         assert!(text.contains("FAIL"), "{text}");
         assert!(text.contains("fix: install opa"), "{text}");
         assert!(text.contains("Still degraded (1 problem)"), "{text}");
     }
 
     #[test]
-    fn warnings_do_not_count_as_problems() {
-        let checks = vec![Check::warn(None, "config", "bad toml")];
-        let text = rendered(Some(("old".into(), None)), &checks);
+    fn render_says_when_there_was_no_record_or_a_healthy_one() {
+        let text = rendered(None, &failing());
+        assert!(text.starts_with("health record: none\n"), "{text}");
+
+        let text = rendered(Some(record(5, &[])), &failing());
         assert!(
-            text.contains("All guards enforcing; sentinel cleared"),
+            text.starts_with("health record: healthy (checked 5s ago)\n"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn warnings_do_not_count_as_problems() {
+        let checks = vec![Check::warn(None, "config", "bad toml")];
+        let text = rendered(Some(record(0, &["old"])), &checks);
+        assert!(text.contains("All guards enforcing"), "{text}");
+        assert!(text.contains("without a restart"), "{text}");
     }
 
     #[test]
@@ -301,33 +309,37 @@ mod tests {
         let checks = failing();
         let problems = healths::problems_of(&checks);
         let mut out = Vec::new();
-        render_json(&None, &checks, &problems, &mut out);
+        render_json(&None, NOW, &checks, &problems, &mut out);
         let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(value["healthy"], false);
+        assert!(value["before"].is_null());
         assert_eq!(value["checks"][1]["status"], "fail");
         assert_eq!(value["checks"][1]["fix"], "install opa");
     }
 
     #[test]
-    fn a_failing_run_keeps_the_sentinel_and_a_clean_run_clears_it() {
-        let dir = std::env::temp_dir().join(format!("cerberus-doctor-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let sentinel = dir.join("cerberus/degraded");
-        let sink = &mut std::io::sink();
+    fn json_output_carries_the_record_doctor_found() {
+        let before = Some(record(240, &["opa not on PATH"]));
+        let mut out = Vec::new();
+        render_json(&before, NOW, &[], &[], &mut out);
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["healthy"], true);
+        assert_eq!(value["before"]["healthy"], false);
+        assert_eq!(value["before"]["problems"][0], "opa not on PATH");
+        assert_eq!(value["before"]["age_seconds"], 240);
+    }
 
-        healths::report(&sentinel, &["boom".to_string()], sink, &mut std::io::sink());
-        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "boom");
+    #[test]
+    fn a_run_records_what_it_found_for_the_gate_to_go_by() {
+        use crate::service::healths::testing::{healthy_paths, scratch_paths};
 
-        healths::report(
-            &sentinel,
-            &["new reason".to_string()],
-            sink,
-            &mut std::io::sink(),
-        );
-        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "new reason");
+        let degraded = scratch_paths("doctor-records-degraded");
+        assert_eq!(run(&degraded, true), 1);
+        assert!(attestations::load(&degraded).is_some_and(|record| !record.healthy()));
 
-        healths::report(&sentinel, &[], sink, &mut std::io::sink());
-        assert!(!sentinel.exists());
-        let _ = fs::remove_dir_all(&dir);
+        let healthy = healthy_paths("doctor-records-healthy");
+        healths::record(&healthy, vec!["left over from an earlier run".to_string()]);
+        assert_eq!(run(&healthy, true), 0);
+        assert!(attestations::load(&healthy).is_some_and(|record| record.healthy()));
     }
 }

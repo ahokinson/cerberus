@@ -40,22 +40,24 @@ enum Command {
     Guard,
     /// Run the fail-closed backstop alone
     ///
-    /// Denies every guarded tool while a head is degraded. Always runs
+    /// Denies every guarded tool while a head is degraded. It goes by the
+    /// health record while that is recent and the guard's files are
+    /// unchanged, and runs the health checks itself otherwise. Always runs
     /// first inside guard; running it directly is mainly for debugging.
     Gate,
     /// Check that the enabled heads are enforcing (the SessionStart hook)
     ///
     /// Verifies each enabled head is doing its job rather than merely
-    /// installed, using a synthetic dangerous command per head. Writes the
-    /// degraded sentinel that gate reads when a check fails.
+    /// installed, using a synthetic dangerous command per head, and stores
+    /// the result as the health record gate goes by.
     Health,
     /// Diagnose a degraded guard, then retest it
     ///
     /// Run it in a terminal: while the guard is degraded, gate blocks the
     /// agent's own Bash tool. Runs every health probe independently, prints
-    /// each result with the fix, and rewrites or clears the degraded sentinel
-    /// by the same rule SessionStart uses. The sentinel is cleared only when
-    /// every check passes. Exits 1 while anything is still failing.
+    /// each result with the fix, and stores the result as the health record
+    /// gate goes by. The record says healthy only when every check passes.
+    /// Exits 1 while anything is still failing.
     Doctor {
         /// Print machine-readable JSON instead of text
         #[arg(long)]
@@ -117,7 +119,7 @@ pub fn run() {
     let paths = Paths::from_env();
     match cli.command {
         Command::Guard => std::process::exit(guards::run(&paths)),
-        Command::Gate => gates::run(&paths.degraded_sentinel()),
+        Command::Gate => gates::run(&paths),
         Command::Health => healths::run(&paths),
         Command::Doctor { json } => std::process::exit(doctors::run(&paths, json)),
         Command::Init => std::process::exit(inits::run(&paths)),

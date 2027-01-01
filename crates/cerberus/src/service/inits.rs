@@ -469,21 +469,26 @@ mod tests {
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(root.join("state/guard")).unwrap();
         fs::write(root.join("state/guard/degraded"), "x").unwrap();
-        for name in ["violations-s1.state", "audit.jsonl", "audit.jsonl.1"] {
-            fs::write(state.join(name), "x").unwrap();
-        }
-        for name in ["cerberus.db", "degraded", "violations-notes.txt"] {
+        // `degraded` is the sentinel the health record replaced.
+        let legacy = [
+            "violations-s1.state",
+            "audit.jsonl",
+            "audit.jsonl.1",
+            "degraded",
+        ];
+        let current = ["cerberus.db", "health.json", "violations-notes.txt"];
+        for name in legacy.iter().chain(&current) {
             fs::write(state.join(name), "x").unwrap();
         }
 
         let removed = remove_legacy(&paths);
 
-        assert_eq!(removed.len(), 4, "{removed:?}");
+        assert_eq!(removed.len(), legacy.len() + 1, "{removed:?}");
         assert!(!root.join("state/guard").exists());
-        for name in ["violations-s1.state", "audit.jsonl", "audit.jsonl.1"] {
+        for name in legacy {
             assert!(!state.join(name).exists(), "{name} should be gone");
         }
-        for name in ["cerberus.db", "degraded", "violations-notes.txt"] {
+        for name in current {
             assert!(state.join(name).exists(), "{name} must stay");
         }
         assert!(remove_legacy(&paths).is_empty(), "second run is a no-op");

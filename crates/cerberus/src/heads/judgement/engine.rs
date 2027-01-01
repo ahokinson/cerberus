@@ -239,20 +239,36 @@ pub fn rule_files(dir: &Path) -> Vec<PathBuf> {
 /// rule, or a rule an agent had mangled, the same as the rule not existing,
 /// with nothing anywhere to say so.
 pub fn load_rules(engine: &Engine, dir: &Path) -> Result<Vec<(String, AST)>, String> {
-    let mut rules = Vec::new();
-    for path in rule_files(dir) {
-        let file = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let src = fs::read_to_string(&path)
-            .map_err(|e| format!("rule script {file} could not be read ({e})"))?;
-        let ast = engine
-            .compile(&src)
-            .map_err(|e| format!("rule script {file} does not compile ({e})"))?;
-        rules.push((file, ast));
-    }
-    Ok(rules)
+    rule_files(dir)
+        .iter()
+        .map(|path| compile(engine, path))
+        .collect()
+}
+
+/// Reads and compiles one rule script, returning its file name with it.
+fn compile(engine: &Engine, path: &Path) -> Result<(String, AST), String> {
+    let file = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let src = fs::read_to_string(path)
+        .map_err(|e| format!("rule script {file} could not be read ({e})"))?;
+    let ast = engine
+        .compile(&src)
+        .map_err(|e| format!("rule script {file} does not compile ({e})"))?;
+    Ok((file, ast))
+}
+
+/// Every rule script in `dir` that can't be read or doesn't compile, each as
+/// the message [`load_rules`] would give for it. `health` reports these so a
+/// broken script is named at the next check rather than discovered as a
+/// string of denied calls.
+pub fn compile_errors(dir: &Path) -> Vec<String> {
+    let engine = build_engine();
+    rule_files(dir)
+        .into_iter()
+        .filter_map(|path| compile(&engine, &path).err())
+        .collect()
 }
 
 /// Loads every rule script in `dir` and runs each one's `check(cmd, cwd,
@@ -863,6 +879,24 @@ mod tests {
             "{why}"
         );
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn compile_errors_names_every_broken_script_and_no_sound_one() {
+        let dir = tempdir("compile-errors");
+        write_rule(&dir, "a-typo.rhai", "fn check(cmd, cwd, input) { ((( ");
+        write_rule(&dir, "b-fine.rhai", "fn check(cmd, cwd, input) { }");
+        write_rule(&dir, "c-typo.rhai", "fn check(cmd, cwd, input) { )))");
+        write_rule(&dir, "notes.txt", "((( not a rule script");
+
+        let errors = compile_errors(&dir);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].starts_with("rule script a-typo.rhai does not compile ("));
+        assert!(errors[1].starts_with("rule script c-typo.rhai does not compile ("));
+        fs::remove_dir_all(&dir).ok();
+
+        assert!(compile_errors(&shipped_rules_dir()).is_empty());
+        assert!(compile_errors(Path::new("/cerberus-test/no/such/dir")).is_empty());
     }
 
     #[test]

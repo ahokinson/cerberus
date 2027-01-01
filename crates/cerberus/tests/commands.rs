@@ -25,23 +25,44 @@ impl Sandbox {
         Self { root }
     }
 
-    fn sentinel(&self) -> PathBuf {
-        self.root.join("state/cerberus/degraded")
+    /// Where the health record is kept.
+    fn health_record(&self) -> PathBuf {
+        self.root.join("state/cerberus/health.json")
     }
 
-    fn plant_sentinel(&self, reason: &str) {
-        let path = self.sentinel();
+    /// The problems the stored health record lists.
+    fn recorded_problems(&self) -> Vec<String> {
+        let record: Value = serde_json::from_str(&read(&self.health_record())).unwrap();
+        record["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|problem| problem.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Stores a health record as an earlier run might have left it. Its
+    /// fingerprint matches nothing, so nothing goes by it; it is only there
+    /// to be read back or replaced.
+    fn plant_health_record(&self, problem: &str) {
+        let path = self.health_record();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, reason).unwrap();
+        let record = serde_json::json!({
+            "checked_at": 1,
+            "fingerprint": "from-an-earlier-run",
+            "problems": [problem],
+        });
+        fs::write(path, record.to_string()).unwrap();
     }
 
-    /// Writes a `config.toml` that runs only the judgement head, with the
-    /// decision record on or off.
+    /// Makes this sandbox one whose guard is enforcing: a `config.toml` that
+    /// runs only the judgement head, with the decision record on or off, and
+    /// then `init`, which installs the shipped rule scripts.
     ///
     /// The sandbox's `PATH` has no tirith or cupcake. With those heads
-    /// enabled a call is denied as unjudged, which is right and has tests of
-    /// its own; a test about rule scripts or the record turns the two heads
-    /// off the documented way instead.
+    /// enabled the guard is degraded and the gate denies every call, which is
+    /// right and has tests of its own; a test about rule scripts or the
+    /// record turns the two heads off the documented way instead.
     fn judgement_only(&self, audit: bool) {
         let config = self.root.join("config/cerberus/config.toml");
         fs::create_dir_all(config.parent().unwrap()).unwrap();
@@ -53,6 +74,9 @@ impl Sandbox {
             ),
         )
         .unwrap();
+        // Exits non-zero for the tools it can't find; the rule scripts are
+        // what this needs from it, and an existing config is left alone.
+        self.run(&["init"]);
     }
 
     /// Puts an executable named `name` on the sandbox's PATH. `body` is a
@@ -195,38 +219,106 @@ fn read(path: &Path) -> String {
 }
 
 #[test]
-fn gate_is_silent_when_nothing_is_degraded() {
+fn gate_is_silent_while_the_guard_is_enforcing() {
     let sandbox = Sandbox::new("gate-silent");
+    sandbox.judgement_only(false);
     let output = sandbox.run(&["gate"]);
     assert!(output.status.success());
     assert_eq!(stdout(&output), "");
+    assert!(
+        sandbox.recorded_problems().is_empty(),
+        "the check the gate ran is recorded as healthy"
+    );
 }
 
 #[test]
-fn gate_denies_with_the_recorded_cause_while_degraded() {
+fn gate_checks_the_guard_itself_and_denies_with_the_cause() {
+    // Nothing is installed and no SessionStart ever ran `health` here: the
+    // gate is the one that finds out.
     let sandbox = Sandbox::new("gate-denies");
-    sandbox.plant_sentinel("policy: opa not on PATH");
+    assert!(!sandbox.health_record().exists());
 
     let value = json(&sandbox.run(&["gate"]));
     let decision = &value["hookSpecificOutput"];
     assert_eq!(decision["permissionDecision"], "deny");
     let reason = decision["permissionDecisionReason"].as_str().unwrap();
-    assert!(reason.contains("opa not on PATH"), "{reason}");
+    assert!(reason.contains("tirith not on PATH"), "{reason}");
+    assert!(reason.contains("opa"), "{reason}");
     assert!(reason.contains("cerberus doctor"), "{reason}");
+    assert!(!sandbox.recorded_problems().is_empty());
 }
 
 #[test]
 fn guard_denies_before_reading_stdin_while_degraded() {
     let sandbox = Sandbox::new("guard-degraded");
-    sandbox.plant_sentinel("risk: tirith not on PATH");
 
     let output = sandbox.run_with_stdin(&["guard"], "");
     let value = json(&output);
     assert_eq!(value["hookSpecificOutput"]["permissionDecision"], "deny");
+    let reason = value["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        reason.contains("guards are degraded"),
+        "the gate's deny, not the unreadable event's: {reason}"
+    );
 }
 
 #[test]
-fn health_writes_the_sentinel_and_tells_the_session() {
+fn the_gate_lifts_by_itself_once_the_guard_is_repaired() {
+    let sandbox = Sandbox::new("gate-lifts");
+    sandbox.judgement_only(false);
+    let rules = sandbox.root.join("config/cerberus/rules");
+    let bash = r#"{"session_id":"s1","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
+    assert!(
+        stdout(&sandbox.run_with_stdin(&["guard"], bash))
+            .trim()
+            .is_empty()
+    );
+
+    // A rule file breaks in the middle of the session: the very next call is
+    // denied, with no SessionStart in between.
+    fs::write(rules.join("typo.rhai"), "fn check(cmd, cwd, input) { (((").unwrap();
+    let denied = stdout(&sandbox.run_with_stdin(&["guard"], bash));
+    assert!(denied.contains("guards are degraded"), "{denied}");
+    assert!(denied.contains("typo.rhai does not compile"), "{denied}");
+
+    // And once it is fixed the next call goes through, with no restart.
+    fs::remove_file(rules.join("typo.rhai")).unwrap();
+    assert!(
+        stdout(&sandbox.run_with_stdin(&["guard"], bash))
+            .trim()
+            .is_empty()
+    );
+}
+
+#[test]
+fn deleting_the_health_record_opens_nothing() {
+    let sandbox = Sandbox::new("record-deleted");
+    let bash = r#"{"session_id":"s1","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
+    assert!(stdout(&sandbox.run_with_stdin(&["guard"], bash)).contains("deny"));
+
+    fs::remove_file(sandbox.health_record()).unwrap();
+    assert!(stdout(&sandbox.run_with_stdin(&["guard"], bash)).contains("deny"));
+
+    // Nor does putting something unreadable, a record that claims the guard
+    // is healthy, or a directory, in its place.
+    fs::write(sandbox.health_record(), r#"{"problems":[]}"#).unwrap();
+    assert!(stdout(&sandbox.run_with_stdin(&["guard"], bash)).contains("deny"));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let forged = serde_json::json!({ "checked_at": now, "fingerprint": "forged", "problems": [] });
+    fs::write(sandbox.health_record(), forged.to_string()).unwrap();
+    assert!(stdout(&sandbox.run_with_stdin(&["guard"], bash)).contains("deny"));
+    fs::remove_file(sandbox.health_record()).unwrap();
+    fs::create_dir_all(sandbox.health_record()).unwrap();
+    assert!(stdout(&sandbox.run_with_stdin(&["guard"], bash)).contains("deny"));
+}
+
+#[test]
+fn health_records_what_it_found_and_tells_the_session() {
     let sandbox = Sandbox::new("health-writes");
 
     let output = sandbox.run(&["health"]);
@@ -239,7 +331,18 @@ fn health_writes_the_sentinel_and_tells_the_session() {
         .unwrap();
     assert!(context.contains("tirith not on PATH"), "{context}");
     assert!(context.contains("cerberus doctor"), "{context}");
-    assert!(read(&sandbox.sentinel()).contains("tirith not on PATH"));
+    let recorded = sandbox.recorded_problems().join("\n");
+    assert!(recorded.contains("tirith not on PATH"), "{recorded}");
+}
+
+#[test]
+fn health_says_nothing_and_records_a_healthy_guard() {
+    let sandbox = Sandbox::new("health-quiet");
+    sandbox.judgement_only(false);
+    let output = sandbox.run(&["health"]);
+    assert!(output.status.success());
+    assert_eq!(stdout(&output), "");
+    assert!(sandbox.recorded_problems().is_empty());
 }
 
 #[test]
@@ -263,17 +366,35 @@ fn doctor_lists_every_failure_with_a_fix_and_exits_nonzero() {
 }
 
 #[test]
-fn doctor_refreshes_the_sentinel_but_never_clears_it_while_failing() {
+fn doctor_shows_the_record_it_found_and_replaces_it_with_what_it_finds() {
     let sandbox = Sandbox::new("doctor-keeps");
-    sandbox.plant_sentinel("a stale reason from an earlier run");
+    sandbox.plant_health_record("a stale reason from an earlier run");
 
     let output = sandbox.run(&["doctor"]);
 
     assert_eq!(output.status.code(), Some(1));
-    let sentinel = read(&sandbox.sentinel());
-    assert!(!sentinel.contains("stale reason"), "{sentinel}");
-    assert!(sentinel.contains("tirith not on PATH"), "{sentinel}");
-    assert!(stdout(&output).contains("a stale reason from an earlier run"));
+    let text = stdout(&output);
+    assert!(text.contains("health record: DEGRADED"), "{text}");
+    assert!(
+        text.contains("recorded: a stale reason from an earlier run"),
+        "{text}"
+    );
+    let recorded = sandbox.recorded_problems().join("\n");
+    assert!(!recorded.contains("stale reason"), "{recorded}");
+    assert!(recorded.contains("tirith not on PATH"), "{recorded}");
+}
+
+#[test]
+fn doctor_is_the_only_way_a_degraded_record_turns_healthy_and_only_by_passing() {
+    let sandbox = Sandbox::new("doctor-clears");
+    sandbox.judgement_only(false);
+    sandbox.plant_health_record("left over");
+
+    let output = sandbox.run(&["doctor"]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert!(stdout(&output).contains("All guards enforcing"));
+    assert!(sandbox.recorded_problems().is_empty());
 }
 
 #[test]
@@ -383,10 +504,12 @@ fn allows_and_rules_surveys_read_the_record() {
     sb.judgement_only(true);
     let rules = sb.root.join("config/cerberus/rules");
     fs::create_dir_all(&rules).unwrap();
+    // Ids no shipped rule's id contains: the shipped scripts are installed
+    // here too, and all of theirs are listed as never fired.
     fs::write(
         rules.join("tripwire.rhai"),
-        r#"fn check(cmd, cwd, input) { if cmd.contains("boom") { "Blocked (T-001): boom" } }
-// "(T-002)" is declared here but never fires"#,
+        r#"fn check(cmd, cwd, input) { if cmd.contains("boom") { "Blocked (TRIP-001): boom" } }
+// "(TRIP-002)" is declared here but never fires"#,
     )
     .unwrap();
 
@@ -411,11 +534,15 @@ fn allows_and_rules_surveys_read_the_record() {
     assert!(allows.contains("Bash: 21 allowed, 1 blocked"), "{allows}");
 
     let rules_out = stdout(&sb.run(&["audit", "rules"]));
-    assert!(rules_out.contains("T-001: 1 times"), "{rules_out}");
+    assert!(rules_out.contains("TRIP-001: 1 times"), "{rules_out}");
     let silent = rules_out.split("never fired:").nth(1).unwrap();
     assert!(
-        silent.contains("T-002") && !silent.contains("T-001"),
+        silent.contains("TRIP-002") && !silent.contains("TRIP-001"),
         "{rules_out}"
+    );
+    assert!(
+        silent.contains("SANDBOX-001"),
+        "the shipped rules are in the inventory: {rules_out}"
     );
 }
 
@@ -474,9 +601,12 @@ esac"#
     fs::create_dir_all(sb.root.join("state/guard")).unwrap();
     fs::create_dir_all(sb.root.join("state/cerberus")).unwrap();
     fs::write(sb.root.join("state/cerberus/violations-old.state"), "x").unwrap();
+    // The file whose presence used to mean "degraded". Nothing reads it now.
+    fs::write(sb.root.join("state/cerberus/degraded"), "an old reason").unwrap();
 
     let out = sb.run(&["init"]);
     let (text, problems) = (stdout(&out), stderr(&out));
+    assert!(!sb.root.join("state/cerberus/degraded").exists());
     assert!(text.contains("cupcake project: created"), "{text}");
     assert!(text.contains("cupcake store: created"), "{text}");
     assert!(text.contains("migration: removed"), "{text}");
@@ -707,7 +837,6 @@ fn audit_tail_summary_and_export_read_the_same_record() {
 fn environment_awareness_reads_the_kube_context_and_terraform_workspace() {
     let sb = Sandbox::new("environment");
     sb.judgement_only(false);
-    sb.run(&["init"]); // writes the shipped rule scripts, and keeps that config
     let call = |command: &str| {
         let payload = format!(
             r#"{{"session_id":"s1","cwd":"{}","tool_name":"Bash","tool_input":{{"command":"{command}"}}}}"#,
@@ -939,85 +1068,92 @@ fn guard_denies_an_event_it_cannot_read() {
     }
 }
 
+const BASH_LS: &str = r#"{"session_id":"s1","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
+
 #[test]
-fn guard_denies_a_call_a_head_cannot_evaluate() {
+fn guard_denies_every_call_while_a_tool_it_needs_is_missing() {
     // The default config with nothing installed: every head is enabled and
     // neither tirith nor cupcake is on PATH.
-    let sb = Sandbox::new("broken-heads");
-
-    let bash = decision_for(
-        &sb,
-        r#"{"session_id":"s1","tool_name":"Bash","tool_input":{"command":"ls"}}"#,
-    );
-    assert_eq!(bash["permissionDecision"], "deny");
-    let reason = bash["permissionDecisionReason"].as_str().unwrap();
-    assert!(
-        reason.contains("the risk (general risk avoidance) head"),
-        "{reason}"
-    );
-    assert!(reason.contains("tirith not on PATH"), "{reason}");
-
-    // Not a shell call, so risk has nothing to scan and policy is the first
-    // head that cannot look.
-    let write = decision_for(
-        &sb,
-        r#"{"session_id":"s1","tool_name":"Write","tool_input":{"file_path":"/work/a.txt"}}"#,
-    );
-    let reason = write["permissionDecisionReason"].as_str().unwrap();
-    assert!(
-        reason.contains("the policy (governance policy) head"),
-        "{reason}"
-    );
-    assert!(reason.contains("cupcake not on PATH"), "{reason}");
-
-    // Each one is counted against the head that could not evaluate.
-    assert_eq!(
-        stdout(&sb.run(&["violations", "s1"])),
-        "risk=1\npolicy=1\njudgement=0\n"
-    );
+    let sb = Sandbox::new("missing-tools");
+    let write =
+        r#"{"session_id":"s1","tool_name":"Write","tool_input":{"file_path":"/work/a.txt"}}"#;
+    for event in [BASH_LS, write] {
+        let decision = decision_for(&sb, event);
+        assert_eq!(decision["permissionDecision"], "deny");
+        let reason = decision["permissionDecisionReason"].as_str().unwrap();
+        assert!(reason.contains("guards are degraded"), "{reason}");
+        assert!(reason.contains("tirith not on PATH"), "{reason}");
+        assert!(reason.contains("cupcake not on PATH"), "{reason}");
+    }
 }
 
 #[test]
-fn guard_denies_when_a_tool_is_on_path_but_cannot_start() {
+fn a_tool_that_stops_working_mid_session_degrades_the_guard_until_it_is_back() {
     let sb = Sandbox::new("dead-tools");
-    let bash = r#"{"session_id":"s1","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
-
-    sb.dead_tool("tirith");
-    let decision = decision_for(&sb, bash);
-    assert_eq!(decision["permissionDecision"], "deny");
-    let reason = decision["permissionDecisionReason"].as_str().unwrap();
-    assert!(reason.contains("tirith could not run ("), "{reason}");
-
-    // With a scanner that works and a project for cupcake to be pointed at,
-    // the policy head is the one whose tool will not start.
     fake_tirith(&sb);
-    fs::create_dir_all(
-        sb.root
-            .join("data/cerberus/cupcake/.cupcake/policies/claude"),
-    )
-    .unwrap();
+    fake_cupcake(&sb);
+    sb.tool("opa", "exit 0");
+    assert_eq!(sb.run(&["init"]).status.code(), Some(0));
+    let allowed = |sb: &Sandbox| stdout(&sb.run_with_stdin(&["guard"], BASH_LS));
+    assert!(allowed(&sb).trim().is_empty(), "healthy to begin with");
+
+    // On PATH, marked executable, and unable to start.
+    sb.dead_tool("tirith");
+    let reason = decision_for(&sb, BASH_LS)["permissionDecisionReason"].to_string();
+    assert!(reason.contains("guards are degraded"), "{reason}");
+    assert!(reason.contains("tirith overlay did not block"), "{reason}");
+    fake_tirith(&sb);
+    assert!(allowed(&sb).trim().is_empty(), "back once the tool is");
+
     sb.dead_tool("cupcake");
-    let decision = decision_for(&sb, bash);
-    let reason = decision["permissionDecisionReason"].as_str().unwrap();
-    assert!(reason.contains("cupcake could not run ("), "{reason}");
+    let reason = decision_for(&sb, BASH_LS)["permissionDecisionReason"].to_string();
+    assert!(reason.contains("cupcake did not block"), "{reason}");
+    fake_cupcake(&sb);
+    assert!(allowed(&sb).trim().is_empty());
 }
 
 #[test]
-fn guard_denies_when_a_rule_script_cannot_run() {
-    let sb = Sandbox::new("broken-rule");
+fn a_rule_script_that_raises_denies_that_call_and_only_that_call() {
+    let sb = Sandbox::new("raising-rule");
     sb.judgement_only(false);
     let rules = sb.root.join("config/cerberus/rules");
-    fs::create_dir_all(&rules).unwrap();
-    fs::write(rules.join("typo.rhai"), "fn check(cmd, cwd, input) { (((").unwrap();
+    // It compiles and stays quiet on the health canaries, so the guard is
+    // healthy; it raises on one command.
+    fs::write(
+        rules.join("raises.rhai"),
+        r#"fn check(cmd, cwd, input) { if cmd.contains("explode") { 1 / 0 } }"#,
+    )
+    .unwrap();
 
     let decision = decision_for(
         &sb,
-        r#"{"session_id":"s1","tool_name":"Bash","tool_input":{"command":"ls"}}"#,
+        r#"{"session_id":"s1","tool_name":"Bash","tool_input":{"command":"explode"}}"#,
     );
     assert_eq!(decision["permissionDecision"], "deny");
     let reason = decision["permissionDecisionReason"].as_str().unwrap();
-    assert!(reason.contains("typo.rhai does not compile"), "{reason}");
+    assert!(
+        reason.contains("the judgement (contextual bad decisions) head could not evaluate"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("raises.rhai could not be evaluated"),
+        "{reason}"
+    );
     assert!(reason.contains(&rules.display().to_string()), "{reason}");
+    // Counted against the head that could not evaluate.
+    assert_eq!(
+        stdout(&sb.run(&["violations", "s1"])),
+        "risk=0\npolicy=0\njudgement=1\n"
+    );
+
+    // The health record was dropped, the guard checked itself again and is
+    // still sound, so an ordinary call goes through.
+    assert!(
+        stdout(&sb.run_with_stdin(&["guard"], BASH_LS))
+            .trim()
+            .is_empty()
+    );
+    assert!(sb.recorded_problems().is_empty());
 }
 
 #[test]
@@ -1135,13 +1271,9 @@ fn write_repo_file(repo: &Path, rel: &str, body: &str) {
     fs::write(file, body).unwrap();
 }
 
-/// `doctor --json` from inside `repo`. The sandbox has no tirith or cupcake,
-/// so doctor leaves the degraded sentinel behind, which would make the gate
-/// deny every later call; it is cleared so the test can keep guarding.
+/// `doctor --json` from inside `repo`.
 fn doctor_in(sb: &Sandbox, repo: &Path) -> Value {
-    let report = json(&sb.run_in(repo, &["doctor", "--json"]));
-    let _ = fs::remove_file(sb.sentinel());
-    report
+    json(&sb.run_in(repo, &["doctor", "--json"]))
 }
 
 fn check_named(report: &Value, id: &str) -> Value {
@@ -1274,19 +1406,31 @@ fn repo_policy_never_displaces_the_overlay() {
     let sb = Sandbox::new("repo-policy-overlay");
     let log = sb.root.join("roots.log");
     // Records the policy root every `tirith check` is handed, and reports
-    // that file as the one in use so no self-heal muddies the log.
+    // that file as the one in use so no self-heal muddies the log. It blocks
+    // the health check's canary and nothing else, so the risk head is
+    // healthy and the gate lets the calls below reach it.
     sb.tool(
         "tirith",
         &format!(
             r#"case "$1" in
 rule) exit 0 ;;
 check)
+  for a; do cmd="$a"; done
   echo "${{TIRITH_POLICY_ROOT:-unset}}" >> "{log}"
-  printf '%s\n' '{{"findings":[],"policy_path_used":"'"$TIRITH_POLICY_ROOT/.tirith/policy.yaml"'"}}' ;;
+  printf '%s\n' '{{"findings":[],"policy_path_used":"'"$TIRITH_POLICY_ROOT/.tirith/policy.yaml"'"}}'
+  case "$cmd" in *guard-health*) exit 1 ;; esac ;;
 esac"#,
             log = log.display()
         ),
     );
+    // There is no cupcake here, so the policy head is switched off; `init`
+    // installs the rule scripts the judgement head needs.
+    let config = sb.root.join("config/cerberus/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "[heads]\npolicy = { disabled = true }\n").unwrap();
+    sb.run(&["init"]);
+    // The last root handed to tirith. A call is always the last to run it:
+    // when the gate has to re-check the guard first, its canary comes before.
     let last_root = || read(&log).lines().last().unwrap().to_string();
     let data = sb.root.join("data/cerberus/tirith");
 

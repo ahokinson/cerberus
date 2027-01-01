@@ -1,7 +1,7 @@
 use std::env;
 use std::fmt;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -14,11 +14,16 @@ pub const PROBE_DEADLINE: Duration = Duration::from_secs(5);
 /// How often [`run_with_deadline`] looks at the child while it waits.
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
+/// The file `bin` resolves to: the first executable of that name on `PATH`.
+pub fn resolve(bin: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    env::split_paths(&path_var)
+        .map(|dir| dir.join(bin))
+        .find(|candidate| is_executable(candidate))
+}
+
 pub fn command_exists(bin: &str) -> bool {
-    let Some(path_var) = env::var_os("PATH") else {
-        return false;
-    };
-    env::split_paths(&path_var).any(|dir| is_executable(&dir.join(bin)))
+    resolve(bin).is_some()
 }
 
 /// A subprocess that ran to the end: how it exited and what it printed.
@@ -176,6 +181,15 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", script]);
         cmd
+    }
+
+    #[test]
+    fn resolve_finds_what_is_on_path_and_nothing_else() {
+        let found = resolve("sh").expect("sh is on PATH wherever tests run");
+        assert!(found.is_absolute() && found.ends_with("sh"), "{found:?}");
+        assert!(command_exists("sh"));
+        assert_eq!(resolve("cerberus-test-binary-that-does-not-exist"), None);
+        assert!(!command_exists("cerberus-test-binary-that-does-not-exist"));
     }
 
     #[test]

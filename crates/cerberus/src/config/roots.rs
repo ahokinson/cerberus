@@ -36,13 +36,35 @@ impl Paths {
         }
     }
 
-    /// cerberus's own runtime state: violation counters, the degraded
-    /// sentinel, and the decision database. Formerly `$XDG_STATE_HOME/guard`.
+    /// cerberus's own runtime state: the health record and the decision
+    /// database. Formerly `$XDG_STATE_HOME/guard`.
     pub fn state_dir(&self) -> PathBuf {
         self.state_home.join("cerberus")
     }
 
-    pub fn degraded_sentinel(&self) -> PathBuf {
+    /// Everything a human or `init` configures: `config.toml`, the rule
+    /// scripts, the tirith fragments, and cerberus's cupcake store.
+    pub fn config_dir(&self) -> PathBuf {
+        self.config_home.join("cerberus")
+    }
+
+    /// Everything cerberus derives and owns outright: the composed tirith
+    /// overlay, the cupcake project, and the approved repo snapshots.
+    pub fn data_dir(&self) -> PathBuf {
+        self.data_home.join("cerberus")
+    }
+
+    /// What the last health check found (`state/attestations.rs`). `gate`
+    /// goes by this record while it is current, and runs the checks again
+    /// when it isn't.
+    pub fn health_file(&self) -> PathBuf {
+        self.state_dir().join("health.json")
+    }
+
+    /// The file whose mere presence used to mean "degraded". Nothing reads
+    /// it now; it is named here only so `init` can remove one an earlier
+    /// version left behind.
+    fn legacy_degraded_sentinel(&self) -> PathBuf {
         self.state_dir().join("degraded")
     }
 
@@ -120,7 +142,7 @@ impl Paths {
     /// gets a cupcake-scaffolded (and therefore version-correct) store
     /// without hand-rolling cupcake's `system/evaluate.rego`.
     pub fn cupcake_init_xdg_config_home(&self) -> PathBuf {
-        self.config_home.join("cerberus")
+        self.config_dir()
     }
 
     /// A cerberus-owned tirith policy root: not a real repo, just a fixed
@@ -229,13 +251,15 @@ impl Paths {
     }
 
     /// Files earlier versions left in [`Self::state_dir`]: per-session
-    /// violation counters (now rows in the state database) and the JSONL
-    /// audit log (now the decision tables). Found by name pattern, so only
-    /// those exact shapes are ever listed; `cerberus init` removes them.
+    /// violation counters (now rows in the state database), the JSONL
+    /// audit log (now the decision tables), and the degraded sentinel (now
+    /// the health record). Found by name pattern, so only those exact shapes
+    /// are ever listed; `cerberus init` removes them.
     pub fn legacy_files(&self) -> Vec<PathBuf> {
         let Ok(entries) = std::fs::read_dir(self.state_dir()) else {
             return Vec::new();
         };
+        let sentinel = self.legacy_degraded_sentinel();
         let mut files: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
@@ -244,7 +268,8 @@ impl Paths {
                 p.is_file()
                     && ((name.starts_with("violations-") && name.ends_with(".state"))
                         || name == "audit.jsonl"
-                        || name == "audit.jsonl.1")
+                        || name == "audit.jsonl.1"
+                        || *p == sentinel)
             })
             .collect();
         files.sort();

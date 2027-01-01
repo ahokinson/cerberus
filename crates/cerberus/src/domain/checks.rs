@@ -3,7 +3,7 @@ use super::Head;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Ok,
-    /// Degrades the guard: collected by [`problems_of`] into the sentinel.
+    /// Degrades the guard: collected by `problems_of` into the health record.
     Fail,
     /// Worth knowing, never degrades. Only `doctor` produces these.
     Warn,
@@ -12,7 +12,7 @@ pub enum Status {
 }
 
 /// One probe's outcome. For a `Fail`, `summary` is the exact problem text
-/// that goes into the sentinel; for the rest it's a short description.
+/// that goes into the health record; for the rest it's a short description.
 #[derive(Clone, Debug)]
 pub struct Check {
     pub head: Option<Head>,
