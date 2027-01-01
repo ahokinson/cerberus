@@ -462,6 +462,12 @@ impl Paths {
 /// `rules/../config.toml`, a path through a symlinked directory, and
 /// `~/.config/…` are three different strings for one file.
 pub fn resolve(path: &str, cwd: &Path, home: &Path) -> PathBuf {
+    follow(path, cwd, home, |_| {})
+}
+
+/// [`resolve`], calling `on_link` with each link it follows on the way, as
+/// the place that link sits.
+fn follow(path: &str, cwd: &Path, home: &Path, mut on_link: impl FnMut(&Path)) -> PathBuf {
     let expanded = match path.strip_prefix('~') {
         Some("") => home.to_path_buf(),
         Some(rest) if rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
@@ -485,6 +491,9 @@ pub fn resolve(path: &str, cwd: &Path, home: &Path) -> PathBuf {
         // applied as written, which is all that can be known about a file
         // that isn't there yet.
         if let Ok(real) = resolved.canonicalize() {
+            if real != resolved {
+                on_link(&resolved);
+            }
             resolved = real;
         }
     }
@@ -576,10 +585,22 @@ impl GuardPaths {
         &self.roots
     }
 
-    /// True if `path`, as some tool or command wrote it, resolves to one of
-    /// the guard's files when taken from `cwd`.
+    /// True if `path`, as some tool or command wrote it, is one of the
+    /// guard's files when taken from `cwd`: it resolves to one, or it goes
+    /// through a link that is one.
+    ///
+    /// The second half is for a file of the guard's that is itself a link
+    /// to somewhere else. Rule scripts deployed from a package are links
+    /// into a read-only store, and a `rules` directory can be a link into a
+    /// dotfiles checkout. Resolved, such a path is no longer under any of
+    /// the guard's directories, and a write to it still replaces the link
+    /// or lands in what the guard reads its rules from.
     pub fn names(&self, path: &str, cwd: &Path) -> bool {
-        self.contains(&resolve(path, cwd, &self.home))
+        let mut through_a_link_of_ours = false;
+        let resolved = follow(path, cwd, &self.home, |link| {
+            through_a_link_of_ours |= self.contains(link);
+        });
+        through_a_link_of_ours || self.contains(&resolved)
     }
 }
 
@@ -758,6 +779,69 @@ mod tests {
         assert!(
             guard.names(&real.join("config.toml").to_string_lossy(), &root),
             "the place the link points at"
+        );
+    }
+
+    /// A guard whose rule scripts are deployed the way a package manager
+    /// does it: the files under cerberus's directory are links into a store
+    /// somewhere else.
+    fn deployed_from_a_store(name: &str) -> (PathBuf, Paths) {
+        let (root, paths) = scratch(name);
+        let store = root.join("store/share/cerberus/rules");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("git-safety.rhai"), "fn check(a, b, c) {}").unwrap();
+        (root, paths)
+    }
+
+    #[test]
+    fn a_rule_script_that_is_a_link_out_of_the_guards_directory_is_still_the_guards() {
+        let (root, paths) = deployed_from_a_store("guard-linked-file");
+        let rules = paths.rule_scripts_dir();
+        fs::create_dir_all(&rules).unwrap();
+        let target = root.join("store/share/cerberus/rules/git-safety.rhai");
+        std::os::unix::fs::symlink(&target, rules.join("git-safety.rhai")).unwrap();
+
+        let guard = paths.guard_paths();
+        let link = "~/.config/cerberus/rules/git-safety.rhai";
+        assert!(
+            !guard.contains(&resolve(link, &root, &paths.home)),
+            "where it resolves to is outside everything the guard owns"
+        );
+        assert!(guard.names(link, &root), "and the link is the guard's");
+
+        // Reached through some other name for cerberus's directory.
+        let side_door = root.join("side-door");
+        std::os::unix::fs::symlink(paths.config_dir(), &side_door).unwrap();
+        let through = side_door.join("rules/git-safety.rhai");
+        assert!(guard.names(&through.to_string_lossy(), &root));
+    }
+
+    #[test]
+    fn a_rules_directory_that_is_a_link_is_still_the_guards_all_the_way_down() {
+        let (root, paths) = deployed_from_a_store("guard-linked-dir");
+        fs::create_dir_all(paths.config_dir()).unwrap();
+        let store = root.join("store/share/cerberus/rules");
+        std::os::unix::fs::symlink(&store, paths.rule_scripts_dir()).unwrap();
+
+        let guard = paths.guard_paths();
+        assert!(guard.names("~/.config/cerberus/rules/git-safety.rhai", &root));
+        assert!(guard.names("~/.config/cerberus/rules/new-rule.rhai", &root));
+        assert!(guard.names("~/.config/cerberus/rules", &root));
+    }
+
+    #[test]
+    fn a_link_that_is_nobodys_to_a_file_that_is_nobodys_is_not_the_guards() {
+        let (root, paths) = deployed_from_a_store("guard-unrelated-link");
+        let notes = root.join("notes");
+        std::os::unix::fs::symlink(root.join("store"), &notes).unwrap();
+        let guard = paths.guard_paths();
+        assert!(
+            !guard.names(
+                &notes
+                    .join("share/cerberus/rules/git-safety.rhai")
+                    .to_string_lossy(),
+                &root
+            )
         );
     }
 
