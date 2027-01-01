@@ -127,11 +127,25 @@ impl Sandbox {
         self.command(args).current_dir(dir).output().unwrap()
     }
 
-    /// `cerberus trust` as a human at a terminal: stdin and stdout are the
-    /// slave side of a real pseudo-terminal, and `answer` is typed at the
-    /// prompt. What the terminal showed comes back as `stdout`; `stderr` stays
-    /// a pipe, as it would be for a person redirecting it.
+    /// `cerberus trust` as a human at a terminal, with `answer` typed at its
+    /// prompt. See [`Self::at_terminal`].
     fn trust_in(&self, dir: &Path, answer: &str) -> Output {
+        self.at_terminal(dir, &["trust"], answer)
+    }
+
+    /// A command that changes what the guard enforces, run as a human at a
+    /// terminal from the sandbox's root. The commands that do that refuse
+    /// without one, which is what keeps an agent from running them.
+    fn as_a_human(&self, args: &[&str]) -> Output {
+        self.at_terminal(&self.root, args, "")
+    }
+
+    /// Runs `cerberus <args>` in `dir` as a human at a terminal: stdin and
+    /// stdout are the slave side of a real pseudo-terminal, and `typed` is
+    /// typed into it, followed by Enter. What the terminal showed comes back
+    /// as `stdout`, with the terminal's `\r\n` line endings; `stderr` stays a
+    /// pipe, as it would be for a person redirecting it.
+    fn at_terminal(&self, dir: &Path, args: &[&str], typed: &str) -> Output {
         use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
         use std::io::Read;
         use std::os::unix::ffi::OsStrExt;
@@ -149,7 +163,7 @@ impl Sandbox {
         let mut screen = master.try_clone().unwrap();
 
         let child = self
-            .command(&["trust"])
+            .command(args)
             .current_dir(dir)
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave))
@@ -165,7 +179,7 @@ impl Sandbox {
             }
             text
         });
-        master.write_all(format!("{answer}\n").as_bytes()).unwrap();
+        master.write_all(format!("{typed}\n").as_bytes()).unwrap();
         let out = child.wait_with_output().unwrap();
         Output {
             status: out.status,
@@ -640,9 +654,34 @@ esac"#
         assert_eq!(guard["command"], "cerberus guard", "{wired}");
         assert_eq!(guard["onFailure"], "block", "{wired}");
         assert_eq!(guard["timeout"], 60, "{wired}");
+        assert_eq!(
+            file["hooks"]["PreToolUse"][0]["matcher"], "*",
+            "{wired}: the hook fires for every tool"
+        );
     }
+    // Claude Code reloads settings live, so it also gets the hook that vets
+    // a reload. Codex has no such event and its file is not given the key.
+    let claude: Value =
+        serde_json::from_str(&read(&sb.root.join("home/.claude/settings.json"))).unwrap();
+    assert_eq!(
+        claude["hooks"]["ConfigChange"][0]["hooks"][0]["command"],
+        "cerberus config-change"
+    );
+    let codex: Value =
+        serde_json::from_str(&read(&sb.root.join("home/.codex/hooks.json"))).unwrap();
+    assert!(codex["hooks"].get("ConfigChange").is_none(), "{codex}");
     // cerberus no longer writes Codex's feature flag: hooks are on by default.
     assert!(!sb.root.join("home/.codex/config.toml").exists());
+
+    // The shipped rule scripts are installed read-only.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let rule = sb.root.join("config/cerberus/rules/git-safety.rhai");
+        assert_eq!(
+            fs::metadata(rule).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+    }
 
     // The one thing left is a person's: trusting the hooks Codex was given.
     assert_eq!(out.status.code(), Some(1), "{text}\n{problems}");
@@ -661,6 +700,52 @@ esac"#
         "{again}"
     );
     assert!(again.contains("refreshed"), "{again}");
+}
+
+#[test]
+fn config_change_blocks_a_reload_that_would_switch_the_guard_off() {
+    let sb = Sandbox::new("config-change");
+    sb.tool("claude", "echo '2.1.358 (Claude Code)'");
+    sb.run(&["init"]);
+    let user = sb.root.join("home/.claude/settings.json");
+    let change = |source: &str, file: &Path| {
+        let event = serde_json::json!({
+            "hook_event_name": "ConfigChange",
+            "source": source,
+            "file_path": file,
+        });
+        sb.run_with_stdin(&["config-change"], &event.to_string())
+    };
+
+    // As `init` left it: nothing to object to.
+    let fine = change("user_settings", &user);
+    assert_eq!(fine.status.code(), Some(0), "{}", stderr(&fine));
+    assert_eq!(stderr(&fine), "");
+
+    // One line in a project's local settings outranks the user's hooks.
+    let local = sb.root.join("work/.claude/settings.local.json");
+    fs::create_dir_all(local.parent().unwrap()).unwrap();
+    fs::write(&local, r#"{"disableAllHooks":true}"#).unwrap();
+    let blocked = change("local_settings", &local);
+    assert_eq!(blocked.status.code(), Some(2));
+    assert!(
+        stderr(&blocked).contains("sets `disableAllHooks`"),
+        "{}",
+        stderr(&blocked)
+    );
+    assert_eq!(stdout(&blocked), "");
+
+    // The user's own file with the guard hook stripped out.
+    fs::write(&user, r#"{"hooks":{}}"#).unwrap();
+    let unwired = change("user_settings", &user);
+    assert_eq!(unwired.status.code(), Some(2));
+    assert!(stderr(&unwired).contains("no longer runs `cerberus guard`"));
+
+    // And an event it cannot read at all.
+    assert_eq!(
+        sb.run_with_stdin(&["config-change"], "").status.code(),
+        Some(2)
+    );
 }
 
 #[test]
@@ -753,7 +838,20 @@ fn source_add_list_sync_and_remove_round_trip_through_a_local_repo() {
     git(&upstream, &["commit", "-q", "-m", "first"]);
     let url = upstream.to_str().unwrap();
 
-    let added = sb.run(&["source", "add", url, "--name", "team"]);
+    // Adding, removing and applying an update change what every guarded call
+    // is judged by, so they need a person at a terminal. Without one they
+    // refuse and nothing is installed.
+    let no_tty = sb.run(&["source", "add", url, "--name", "team"]);
+    assert_eq!(no_tty.status.code(), Some(1));
+    assert!(
+        stderr(&no_tty).contains("needs a terminal"),
+        "{}",
+        stderr(&no_tty)
+    );
+    assert!(!sb.root.join("config/cerberus/rules/sources/team").exists());
+    assert!(stdout(&sb.run(&["source", "list"])).contains("no policy sources"));
+
+    let added = sb.as_a_human(&["source", "add", url, "--name", "team"]);
     assert!(added.status.success(), "{}", stderr(&added));
     assert!(stdout(&added).contains("source 'team' added"));
     assert!(stderr(&added).contains("installed unvalidated"));
@@ -785,7 +883,16 @@ fn source_add_list_sync_and_remove_round_trip_through_a_local_repo() {
     assert!(text.contains("update available"), "{text}");
     assert!(text.contains("source sync team --yes"), "{text}");
 
-    let applied = stdout(&sb.run(&["source", "sync", "team", "--yes"]));
+    // Looking at a pending update needs no terminal. Applying it does.
+    let unattended = sb.run(&["source", "sync", "team", "--yes"]);
+    assert_eq!(unattended.status.code(), Some(1));
+    assert!(stderr(&unattended).contains("needs a terminal"));
+    assert!(
+        !sb.root
+            .join("config/cerberus/rules/sources/team/more.rhai")
+            .exists()
+    );
+    let applied = stdout(&sb.as_a_human(&["source", "sync", "team", "--yes"]));
     assert!(applied.contains("team: updated"), "{applied}");
     assert!(
         sb.root
@@ -794,12 +901,40 @@ fn source_add_list_sync_and_remove_round_trip_through_a_local_repo() {
     );
 
     assert_eq!(sb.run(&["source", "sync", "nope"]).status.code(), Some(1));
-    assert!(stdout(&sb.run(&["source", "remove", "team"])).contains("removed"));
+    // Removing a source removes rules, which an agent must not be able to do.
+    let unattended = sb.run(&["source", "remove", "team"]);
+    assert_eq!(unattended.status.code(), Some(1));
+    assert!(stderr(&unattended).contains("needs a terminal"));
+    assert!(sb.root.join("config/cerberus/rules/sources/team").exists());
+    assert!(stdout(&sb.as_a_human(&["source", "remove", "team"])).contains("removed"));
     assert!(!sb.root.join("config/cerberus/rules/sources/team").exists());
-    let gone = sb.run(&["source", "remove", "team"]);
+    let gone = sb.as_a_human(&["source", "remove", "team"]);
     assert_eq!(gone.status.code(), Some(1));
     assert!(stdout(&gone).contains("no source named"));
     assert!(stdout(&sb.run(&["source", "list"])).contains("no policy sources"));
+}
+
+#[test]
+fn source_commands_that_change_the_rules_refuse_without_a_terminal() {
+    let sb = Sandbox::new("source-no-tty");
+    for args in [
+        vec!["source", "add", "someone/rules"],
+        vec!["source", "remove", "team"],
+        vec!["source", "sync", "--yes"],
+        vec!["source", "sync", "team", "--yes"],
+    ] {
+        let out = sb.run(&args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let message = stderr(&out);
+        assert!(message.contains("needs a terminal"), "{args:?}: {message}");
+        assert!(message.contains("a human's call"), "{args:?}: {message}");
+    }
+    assert!(!sb.root.join("config/cerberus/config.toml").exists());
+
+    // Reading is open to anyone: listing, and seeing what an update holds.
+    assert!(sb.run(&["source", "list"]).status.success());
+    let nothing_to_sync = sb.run(&["source", "sync"]);
+    assert!(!stderr(&nothing_to_sync).contains("needs a terminal"));
 }
 
 #[test]
@@ -905,11 +1040,11 @@ fn audit_commands_say_so_when_the_database_is_unreadable() {
 #[test]
 fn source_add_rejects_what_it_cannot_use() {
     let sb = Sandbox::new("source-bad");
-    let bad_spec = sb.run(&["source", "add", "not-a-slug"]);
+    let bad_spec = sb.as_a_human(&["source", "add", "not-a-slug"]);
     assert_eq!(bad_spec.status.code(), Some(1));
     assert!(stderr(&bad_spec).contains("couldn't add source"));
 
-    let no_git = sb.run(&["source", "add", "/nowhere/team"]);
+    let no_git = sb.as_a_human(&["source", "add", "/nowhere/team"]);
     assert_eq!(no_git.status.code(), Some(1));
     assert!(
         stderr(&no_git).contains("git not on PATH"),
@@ -918,7 +1053,7 @@ fn source_add_rejects_what_it_cannot_use() {
     );
 
     std::os::unix::fs::symlink(real("git"), sb.root.join("bin/git")).unwrap();
-    let unreachable = sb.run(&["source", "add", "/nowhere/team"]);
+    let unreachable = sb.as_a_human(&["source", "add", "/nowhere/team"]);
     assert_eq!(unreachable.status.code(), Some(1));
     assert!(stderr(&unreachable).contains("couldn't add source 'team'"));
 }
@@ -1231,7 +1366,7 @@ fn source_content_is_validated_by_opa_and_tirith_before_it_installs() {
         "custom_rules:\n  - id: fires\n    context: [exec]\n    pattern: 'a'\n    examples_bad: ['fire:team-fires']\n  - id: silent\n    context: [exec]\n    pattern: 'b'\n    examples_bad: ['nothing']\n",
         "package team\n",
     );
-    let added = sb.run(&["source", "add", &good, "--name", "team"]);
+    let added = sb.as_a_human(&["source", "add", &good, "--name", "team"]);
     assert!(added.status.success(), "{}", stderr(&added));
     let warnings = stderr(&added);
     assert!(
@@ -1243,7 +1378,7 @@ fn source_content_is_validated_by_opa_and_tirith_before_it_installs() {
 
     // A policy opa rejects, or a tirith fragment tirith rejects, aborts the add.
     let bad_rego = make_repo("badrego", "custom_rules: []\n", "package reject\n");
-    let rejected = sb.run(&["source", "add", &bad_rego, "--name", "reject"]);
+    let rejected = sb.as_a_human(&["source", "add", &bad_rego, "--name", "reject"]);
     assert_eq!(rejected.status.code(), Some(1));
     assert!(
         stderr(&rejected).contains("failed opa validation"),
@@ -1255,7 +1390,7 @@ fn source_content_is_validated_by_opa_and_tirith_before_it_installs() {
         "custom_rules:\n  - id: INVALID\n    context: [exec]\n    pattern: 'x'\n",
         "package ok\n",
     );
-    let rejected = sb.run(&["source", "add", &bad_yaml, "--name", "badyaml"]);
+    let rejected = sb.as_a_human(&["source", "add", &bad_yaml, "--name", "badyaml"]);
     assert_eq!(rejected.status.code(), Some(1));
     assert!(
         stderr(&rejected).contains("failed tirith validation"),
@@ -1269,7 +1404,7 @@ fn source_content_is_validated_by_opa_and_tirith_before_it_installs() {
         "fail_mode: closed\ncustom_rules: []\n",
         "package ok\n",
     );
-    let refused = sb.run(&["source", "add", &loosen, "--name", "loosen"]);
+    let refused = sb.as_a_human(&["source", "add", &loosen, "--name", "loosen"]);
     assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
 }
 

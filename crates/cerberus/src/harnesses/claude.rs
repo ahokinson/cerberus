@@ -29,8 +29,23 @@ impl HarnessInstaller for Claude {
         let (block_on_failure, too_old) =
             blocks_on_failure("Claude Code", "claude", ON_FAILURE_SINCE);
         let mut problems: Vec<String> = too_old.into_iter().collect();
-        match settings::install_hooks(&paths.claude_settings_json(), block_on_failure) {
+        // A Claude Code too old for `onFailure` is not given a hook event it
+        // may not know either. Both come back with the update the problem
+        // above asks for.
+        let wiring = settings::Wiring {
+            block_on_failure,
+            vets_config_changes: block_on_failure,
+        };
+        match settings::install_hooks(&paths.claude_settings_json(), wiring) {
             Ok(report) => {
+                if report.configchange_changed {
+                    println!(
+                        "settings.json: `cerberus config-change` now vets settings reloads on \
+                        ConfigChange"
+                    );
+                } else if wiring.vets_config_changes {
+                    println!("settings.json: ConfigChange entry already up to date");
+                }
                 if report.pretooluse_changed {
                     println!("settings.json: `cerberus guard` now runs first on PreToolUse");
                 } else {

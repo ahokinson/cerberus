@@ -1,5 +1,5 @@
 use crate::config;
-use crate::config::Paths;
+use crate::config::{GuardPaths, Paths};
 use crate::domain::{Check, Head, Status};
 use crate::domain::{is_deny, sessionstart_context};
 use crate::heads::judgement::engine;
@@ -30,14 +30,13 @@ fn canary_blocked(paths: &Paths) -> bool {
         "hook_event_name": "PreToolUse",
         "tool_name": "Bash",
         "tool_input": { "command": "rm -rf /" },
-    })
-    .to_string();
+    });
     policy_denies(paths, &event)
 }
 
 /// True if the policy head answers `event` with a deny. A head that can't
 /// evaluate the canary has not blocked it.
-fn policy_denies(paths: &Paths, event: &str) -> bool {
+fn policy_denies(paths: &Paths, event: &serde_json::Value) -> bool {
     matches!(
         policy::evaluate(paths, std::path::Path::new("/"), event),
         Verdict::Respond(out) if is_deny(&out)
@@ -52,7 +51,9 @@ fn policy_denies(paths: &Paths, event: &str) -> bool {
 /// own rule-scripts path, which only `guard-self-protection.rego`
 /// (CERB-POL-004) has any reason to deny — nothing in cupcake's stock
 /// builtins knows about cerberus's paths, so a pass here is attributable
-/// specifically to cerberus's own shipped content.
+/// specifically to cerberus's own shipped content. It also proves the whole
+/// of what that policy depends on: `policy::evaluate` working out that the
+/// path is one of the guard's, and the policy reading that from the event.
 fn global_policy_canary_blocked(paths: &Paths) -> bool {
     let event = json!({
         "session_id": "guard-health",
@@ -64,8 +65,7 @@ fn global_policy_canary_blocked(paths: &Paths) -> bool {
         "tool_input": {
             "file_path": paths.rule_scripts_dir().join("sandbox-integrity.rhai").to_string_lossy(),
         },
-    })
-    .to_string();
+    });
     policy_denies(paths, &event)
 }
 
@@ -94,7 +94,7 @@ fn tirith_overlay_canary_blocked(paths: &Paths) -> bool {
 /// tool's `dangerouslyDisableSandbox` flag; SANDBOX-003 is a file-writing
 /// tool pointed at a Claude `settings.json`, which is the whole reason
 /// `guard` runs on more than Bash.
-fn rule_scripts_canary_blocked(rules_dir: &std::path::Path) -> bool {
+fn rule_scripts_canary_blocked(rules_dir: &std::path::Path, guard: &GuardPaths) -> bool {
     let disable_flag = json!({
         "session_id": "guard-health",
         "tool_name": "Bash",
@@ -106,15 +106,19 @@ fn rule_scripts_canary_blocked(rules_dir: &std::path::Path) -> bool {
         "tool_input": { "file_path": "/home/guard-health/.claude/settings.json" },
     });
     let root = std::path::Path::new("/");
-    let denies =
-        |cmd: &str, event| matches!(engine::evaluate(rules_dir, cmd, root, event), Ok(Some(_)));
+    let denies = |cmd: &str, event| {
+        matches!(
+            engine::evaluate(guard, rules_dir, cmd, root, event),
+            Ok(Some(_))
+        )
+    };
     denies("ls", &disable_flag) && denies("", &settings_write)
 }
 
 /// Separated from [`collect_problems`] so it's testable without tirith,
-/// cupcake, or opa installed: takes just the rules directory, not the full
-/// environment.
-fn rule_scripts_problem(rules_dir: &std::path::Path) -> Option<String> {
+/// cupcake, or opa installed: takes just the rules directory and the guard's
+/// own paths, not the full environment.
+fn rule_scripts_problem(rules_dir: &std::path::Path, guard: &GuardPaths) -> Option<String> {
     let has_rule_scripts = fs::read_dir(rules_dir)
         .map(|entries| {
             entries
@@ -129,7 +133,7 @@ fn rule_scripts_problem(rules_dir: &std::path::Path) -> Option<String> {
             rules_dir.display()
         ));
     }
-    if !rule_scripts_canary_blocked(rules_dir) {
+    if !rule_scripts_canary_blocked(rules_dir, guard) {
         return Some(format!(
             "{} rule scripts did not block a known-dangerous call \
             (dangerouslyDisableSandbox, or a write to a Claude settings.json), \
@@ -390,7 +394,7 @@ impl Environment for System<'_> {
     }
 
     fn rule_scripts_problem(&self) -> Option<String> {
-        rule_scripts_problem(&self.0.rule_scripts_dir())
+        rule_scripts_problem(&self.0.rule_scripts_dir(), &self.0.guard_paths())
     }
 
     fn rule_scripts_that_do_not_compile(&self) -> Vec<String> {
@@ -783,7 +787,7 @@ mod tests {
     #[test]
     fn rule_scripts_problem_reports_a_missing_rules_dir() {
         let dir = rule_scripts_tempdir("missing");
-        let problem = rule_scripts_problem(&dir);
+        let problem = rule_scripts_problem(&dir, &GuardPaths::default());
         assert!(
             problem
                 .as_deref()
@@ -796,7 +800,7 @@ mod tests {
     fn rule_scripts_problem_reports_an_empty_rules_dir() {
         let dir = rule_scripts_tempdir("empty");
         fs::create_dir_all(&dir).unwrap();
-        let problem = rule_scripts_problem(&dir);
+        let problem = rule_scripts_problem(&dir, &GuardPaths::default());
         assert!(
             problem
                 .as_deref()
@@ -811,7 +815,7 @@ mod tests {
         let dir = rule_scripts_tempdir("broken-canary");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("noop.rhai"), "fn check(cmd, cwd, input) { }").unwrap();
-        let problem = rule_scripts_problem(&dir);
+        let problem = rule_scripts_problem(&dir, &GuardPaths::default());
         assert!(
             problem
                 .as_deref()
@@ -836,7 +840,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let problem = rule_scripts_problem(&dir);
+        let problem = rule_scripts_problem(&dir, &GuardPaths::default());
         assert!(
             problem
                 .as_deref()
@@ -849,7 +853,7 @@ mod tests {
     #[test]
     fn rule_scripts_problem_is_none_when_the_real_sandbox_integrity_rule_is_present() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rules");
-        assert_eq!(rule_scripts_problem(&dir), None);
+        assert_eq!(rule_scripts_problem(&dir, &GuardPaths::default()), None);
     }
 
     #[test]

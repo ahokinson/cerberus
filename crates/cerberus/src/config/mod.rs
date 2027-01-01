@@ -1,5 +1,5 @@
 mod roots;
 mod settings;
 
-pub use roots::Paths;
+pub use roots::{GuardPaths, Paths, resolve};
 pub use settings::*;

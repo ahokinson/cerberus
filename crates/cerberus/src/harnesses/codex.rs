@@ -167,7 +167,13 @@ impl HarnessInstaller for Codex {
     fn install(&self, paths: &Paths) -> Vec<String> {
         let (block_on_failure, too_old) = blocks_on_failure("Codex", "codex", ON_FAILURE_SINCE);
         let mut problems: Vec<String> = too_old.into_iter().collect();
-        match settings::install_hooks(&paths.codex_hooks_json(), block_on_failure) {
+        // Codex has no event for a config reload, and rebuilds its hooks
+        // only when a client asks it to, so there is nothing to vet.
+        let wiring = settings::Wiring {
+            block_on_failure,
+            vets_config_changes: false,
+        };
+        match settings::install_hooks(&paths.codex_hooks_json(), wiring) {
             Ok(report) => {
                 if report.pretooluse_changed {
                     println!("codex hooks.json: `cerberus guard` now runs first on PreToolUse");

@@ -1,4 +1,6 @@
+use crate::config::GuardPaths;
 use serde_json::Value;
+use std::path::Path;
 
 /// The `tool_input` keys that name a filesystem path, in the fixed order
 /// [`paths`] reports them.
@@ -30,6 +32,21 @@ pub fn paths(input: &Value) -> Vec<String> {
         .iter()
         .filter_map(|key| tool_input_str(input, key))
         .map(String::from)
+        .collect()
+}
+
+/// The paths this event's `tool_input` names that are the guard's own files
+/// (`Paths::guard_paths`), as the tool wrote them.
+///
+/// Each is resolved from `cwd` before it is matched, so a relative path, a
+/// `..`, a `~` and a path through a symlink are all recognized for the file
+/// they reach. Matching the string the tool sent would miss every one of
+/// those, and used to mistake any directory that happened to be named like
+/// the guard's for the guard's.
+pub fn guard_paths_named(input: &Value, cwd: &Path, guard: &GuardPaths) -> Vec<String> {
+    paths(input)
+        .into_iter()
+        .filter(|path| guard.names(path, cwd))
         .collect()
 }
 
@@ -100,6 +117,58 @@ mod tests {
         assert_eq!(
             paths(&event("Write", json!({ "file_path": 7 }))),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn guard_paths_named_finds_the_guards_files_however_they_are_spelled() {
+        let home = Path::new("/cerberus-tool-test/home/someone");
+        let paths = crate::config::Paths {
+            state_home: home.join(".local/state"),
+            data_home: home.join(".local/share"),
+            config_home: home.join(".config"),
+            cache_home: home.join(".cache"),
+            home: home.to_path_buf(),
+        };
+        let guard = paths.guard_paths();
+        let cwd = home.join("work/app");
+        let named = |file_path: &str| {
+            guard_paths_named(
+                &event("Write", json!({ "file_path": file_path })),
+                &cwd,
+                &guard,
+            )
+        };
+
+        for guarded in [
+            "/cerberus-tool-test/home/someone/.config/cerberus/rules/git-safety.rhai",
+            "~/.config/cerberus/config.toml",
+            "../../.config/cerberus/config.toml",
+            "/cerberus-tool-test/home/someone/.claude/settings.json",
+            ".claude/settings.local.json",
+            "src/../.codex/config.toml",
+            "~/.local/state/cerberus/health.json",
+        ] {
+            assert_eq!(named(guarded), vec![guarded.to_string()], "{guarded}");
+        }
+        for ordinary in [
+            "src/main.rs",
+            "/cerberus-tool-test/home/someone/Developer/cerberus/crates/cerberus/rules/x.rhai",
+            "~/.config/other/config.toml",
+            ".claude/CLAUDE.md",
+        ] {
+            assert!(named(ordinary).is_empty(), "{ordinary}");
+        }
+
+        let notebook = event(
+            "NotebookEdit",
+            json!({ "notebook_path": ".claude/settings.json" }),
+        );
+        assert_eq!(guard_paths_named(&notebook, &cwd, &guard).len(), 1);
+        let bash = event("Bash", json!({ "command": "rm ~/.claude/settings.json" }));
+        assert!(
+            guard_paths_named(&bash, &cwd, &guard).is_empty(),
+            "a command line is the shell helper's to read, not this one's"
         );
     }
 

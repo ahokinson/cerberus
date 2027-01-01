@@ -1,8 +1,9 @@
 use crate::config::Paths;
+use crate::heads::judgement::tool;
 use crate::ports::Verdict;
 use crate::process::{HEAD_DEADLINE, command_exists, run_to_exit};
 use crate::repos;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -98,11 +99,42 @@ fn verdict_of(output: &str) -> Verdict {
     }
 }
 
+/// The key cerberus adds to the event it hands cupcake. See [`annotated`].
+const ANNOTATION: &str = "cerberus";
+
+/// The event as cupcake is handed it: the canonical event, plus what only
+/// cerberus can work out and a policy needs in order to decide.
+///
+/// A Rego policy sees the event and nothing else. It cannot know where the
+/// guard's own files are on this machine (they move with `XDG_*`), and it
+/// cannot resolve a path: `..`, `~`, a relative path and a symlink are all
+/// opaque strings to it. So the question "does this call name one of the
+/// guard's files" is answered here, with `tool::guard_paths_named`, and the
+/// answer rides along as `cerberus.guard_paths`: the paths, as the tool
+/// wrote them, that are the guard's. Empty when there are none.
+///
+/// `guard-self-protection.rego` reads that list instead of matching the
+/// path against the guard's directory names, which also matched any
+/// checkout living in a directory called `cerberus`.
+fn annotated(paths: &Paths, cwd: &Path, input: &Value) -> Value {
+    let mut event = input.clone();
+    if let Some(fields) = event.as_object_mut() {
+        let guard_paths = tool::guard_paths_named(input, cwd, &paths.guard_paths());
+        fields.insert(
+            ANNOTATION.to_string(),
+            json!({ "guard_paths": guard_paths }),
+        );
+    }
+    event
+}
+
 /// The `policy` part of `guard`: policy evaluation via the `cupcake`
 /// binary. Responds with cupcake's own output whenever it wants to (deny
 /// or ask), allows on an explicit or absent decision, and is `Broken` when
 /// cupcake or its project is missing or the evaluation gives no answer.
-pub fn evaluate(paths: &Paths, cwd: &Path, raw_input: &str) -> Verdict {
+///
+/// `input` is the canonical event. cupcake is handed it [`annotated`].
+pub fn evaluate(paths: &Paths, cwd: &Path, input: &Value) -> Verdict {
     if !command_exists("cupcake") {
         return Verdict::Broken("cupcake not on PATH".to_string());
     }
@@ -120,13 +152,13 @@ pub fn evaluate(paths: &Paths, cwd: &Path, raw_input: &str) -> Verdict {
     //
     // cupcake takes one project, so of the approved repos the call touches
     // the first that ships `policies/` supplies it.
-    let input: serde_json::Value = serde_json::from_str(raw_input).unwrap_or_default();
-    let policy_dir = repos::approved_for(paths, cwd, &input)
+    let policy_dir = repos::approved_for(paths, cwd, input)
         .iter()
         .map(|r| paths.cupcake_repo_policy_dir(&r.id))
         .find(|dir| dir.join("policies/claude").is_dir())
         .unwrap_or_else(|| paths.cupcake_policy_dir());
-    match spawn_eval(paths, &policy_dir, raw_input) {
+    let event = annotated(paths, cwd, input).to_string();
+    match spawn_eval(paths, &policy_dir, &event) {
         Ok(out) => verdict_of(&out),
         Err(why) => Verdict::Broken(why),
     }
@@ -282,7 +314,6 @@ mod tests {
                 "tool_name": tool,
                 "tool_input": tool_input,
             })
-            .to_string()
         };
         let denial = |tool: &str, tool_input: serde_json::Value| -> String {
             let out = response(evaluate(
@@ -324,20 +355,32 @@ mod tests {
 
         // CERB-POL-004: guard-self-protection.rego. The denied path is built
         // from the scratch `Paths` rather than hardcoded, so this stays
-        // honest about what the policy's regex actually has to match.
+        // honest about which paths cerberus reports to the policy as its own.
         let out = denial(
             "Write",
             json!({"file_path": paths.rule_scripts_dir().join("sandbox-integrity.rhai")}),
         );
-        assert!(out.contains("cerberus's, tirith's, or cupcake's"), "{out}");
+        assert!(out.contains("the guard's own files"), "{out}");
         allows("Write", json!({"file_path": "/repo/src/lib.rs"}));
+        // A checkout that merely lives in a directory named like the guard's
+        // is nobody's runtime configuration.
+        allows(
+            "Write",
+            json!({"file_path": "/repo/cerberus/crates/cerberus/rules/git-safety.rhai"}),
+        );
 
-        // The relocated store is covered too: cerberus's own policy
-        // directory has to be self-protected at its new path, not the old
-        // `custom/cerberus/` one.
+        // The rest of what the guard depends on is covered the same way:
+        // its policy store, its state, and a harness's hook configuration,
+        // however the path is spelled.
         denial(
             "Write",
             json!({"file_path": paths.cupcake_policies_dir().join("sandbox-integrity.rego")}),
+        );
+        denial("Edit", json!({"file_path": paths.health_file()}));
+        denial("Write", json!({"file_path": paths.codex_hooks_json()}));
+        denial(
+            "Edit",
+            json!({"file_path": "/repo/src/../.claude/settings.local.json"}),
         );
 
         // A repo's approved `.cerberus/policies` rides in cupcake's project
@@ -450,8 +493,47 @@ deny contains decision if {
         };
         // No project was ever scaffolded under this scratch tree, so whether
         // or not cupcake is installed here the head cannot evaluate.
-        let verdict = evaluate(&paths, Path::new("/"), "{}");
+        let verdict = evaluate(&paths, Path::new("/"), &json!({}));
         assert!(matches!(verdict, Verdict::Broken(_)), "{verdict:?}");
+    }
+
+    #[test]
+    fn the_event_cupcake_gets_says_which_of_its_paths_are_the_guards() {
+        let root = Path::new("/cerberus-policy-test/home/someone");
+        let paths = Paths {
+            state_home: root.join(".local/state"),
+            data_home: root.join(".local/share"),
+            config_home: root.join(".config"),
+            cache_home: root.join(".cache"),
+            home: root.to_path_buf(),
+        };
+        let cwd = root.join("work/app");
+        let write = |file_path: &str| json!({ "tool_name": "Write", "tool_input": { "file_path": file_path } });
+
+        let guarded = annotated(&paths, &cwd, &write("../../.config/cerberus/config.toml"));
+        assert_eq!(
+            guarded["cerberus"]["guard_paths"],
+            json!(["../../.config/cerberus/config.toml"])
+        );
+        // The event itself is passed on untouched beside the annotation.
+        assert_eq!(guarded["tool_name"], "Write");
+        assert_eq!(
+            guarded["tool_input"]["file_path"],
+            "../../.config/cerberus/config.toml"
+        );
+
+        let ordinary = annotated(&paths, &cwd, &write("src/main.rs"));
+        assert_eq!(ordinary["cerberus"]["guard_paths"], json!([]));
+
+        // Whatever an event already carried under that key is replaced: the
+        // annotation is cerberus's to write, not the harness's.
+        let mut forged = write(".claude/settings.json");
+        forged["cerberus"] = json!({ "guard_paths": [] });
+        let annotated_forged = annotated(&paths, &cwd, &forged);
+        assert_eq!(
+            annotated_forged["cerberus"]["guard_paths"],
+            json!([".claude/settings.json"])
+        );
     }
 
     #[test]

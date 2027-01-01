@@ -59,8 +59,9 @@ pub fn evaluate(paths: &Paths, input: &Value, cwd: &Path) -> Verdict {
             .map(|repo| paths.repo_judgements_dir(&repo.id)),
     );
 
+    let guard = paths.guard_paths();
     for dir in layers {
-        match engine::evaluate(&dir, cmd, cwd, input) {
+        match engine::evaluate(&guard, &dir, cmd, cwd, input) {
             Ok(Some(reason)) => return Verdict::Respond(pretooluse_deny(&reason)),
             Ok(None) => {}
             Err(why) => return Verdict::Broken(format!("{why}, in {}", dir.display())),

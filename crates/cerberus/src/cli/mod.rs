@@ -4,10 +4,11 @@ mod sources;
 mod trust;
 
 use crate::config::Paths;
-use crate::service::{doctors, gates, guards, healths, inits};
+use crate::service::{changes, doctors, gates, guards, healths, inits};
 use crate::state::violations;
 use args::{AuditCommand, SourceCommand};
 use clap::{Parser, Subcommand};
+use std::io::IsTerminal;
 
 /// A three-headed guard for Claude Code's tool calls
 ///
@@ -51,6 +52,15 @@ enum Command {
     /// installed, using a synthetic dangerous command per head, and stores
     /// the result as the health record gate goes by.
     Health,
+    /// Vet a settings file Claude Code is about to reload (the ConfigChange hook)
+    ///
+    /// Reads the hook event JSON on stdin. Claude Code reloads its settings
+    /// files live, hooks included, so one edit can take the guard out of a
+    /// running session. This exits 2, which blocks the reload, when the
+    /// changed file sets disableAllHooks, or when the user's settings file
+    /// no longer runs cerberus guard and the system-level settings do not
+    /// either. It exits 0 otherwise.
+    ConfigChange,
     /// Diagnose a degraded guard, then retest it
     ///
     /// Run it in a terminal: while the guard is degraded, gate blocks the
@@ -114,6 +124,19 @@ enum Command {
     },
 }
 
+/// True when a person is at both ends: stdin and stdout are a terminal.
+///
+/// This is the gate on every command that changes what the guard enforces
+/// (`trust`, and the `source` commands that install or remove rules). An
+/// agent's shell has no terminal, which is what actually keeps it from
+/// running them; the rule that denies the command line is only the early,
+/// best-effort version. No build, debug or release, has a way to claim a
+/// terminal it does not have; the tests drive these commands through a real
+/// pseudo-terminal instead.
+fn at_a_terminal() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
 pub fn run() {
     let cli = Cli::parse();
     let paths = Paths::from_env();
@@ -121,6 +144,7 @@ pub fn run() {
         Command::Guard => std::process::exit(guards::run(&paths)),
         Command::Gate => gates::run(&paths),
         Command::Health => healths::run(&paths),
+        Command::ConfigChange => std::process::exit(changes::run(&paths)),
         Command::Doctor { json } => std::process::exit(doctors::run(&paths, json)),
         Command::Init => std::process::exit(inits::run(&paths)),
         Command::Violations { session } => match violations::read_counts(&paths, &session) {

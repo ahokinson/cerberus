@@ -16,13 +16,43 @@ use std::process::Command;
 /// `rules_dir`, creating it if needed. Overwrites only the known filenames;
 /// any other `.rhai` file already there (a personal rule) is left alone.
 /// Returns the number of scripts written.
+///
+/// Each is left read-only, as the nix package already installs them. The
+/// guard refuses the agent's writes to these files; the mode is for
+/// everything that doesn't go through the guard, and it makes a careless
+/// edit fail instead of quietly changing what is enforced until the next
+/// `init`.
 fn write_rule_scripts(rules_dir: &Path) -> io::Result<usize> {
     fs::create_dir_all(rules_dir)?;
     for (name, contents) in embedded::RULES {
-        fs::write(rules_dir.join(name), contents)?;
+        let path = rules_dir.join(name);
+        // A read-only file from the last run can't be written over in place.
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        fs::write(&path, contents)?;
+        make_read_only(&path)?;
     }
     Ok(embedded::RULES.len())
 }
+
+#[cfg(unix)]
+fn make_read_only(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(SHIPPED_RULE_MODE))
+}
+
+#[cfg(not(unix))]
+fn make_read_only(path: &Path) -> io::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions)
+}
+
+/// Read for everyone, write for nobody.
+#[cfg(unix)]
+const SHIPPED_RULE_MODE: u32 = 0o444;
 
 /// Writes cerberus's shipped Rego policies (`embedded::CUPCAKE_POLICIES`)
 /// into `dir` — cerberus's own cupcake store's policy directory (see
@@ -539,6 +569,38 @@ mod tests {
             .map(|(name, _)| fs::read_to_string(dir.join(name)).unwrap())
             .collect();
         assert_eq!(first, second);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shipped_rule_scripts_are_left_read_only_and_can_still_be_refreshed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir("read-only-rules");
+        write_rule_scripts(&dir).unwrap();
+        let (name, shipped) = embedded::RULES[0];
+        let path = dir.join(name);
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o444);
+        assert!(
+            fs::write(&path, "fn check(cmd, cwd, input) { }").is_err(),
+            "an edit in place is refused"
+        );
+
+        // Someone forces an edit through anyway; the next init puts the
+        // shipped script back, read-only again.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&path, "fn check(cmd, cwd, input) { }").unwrap();
+        write_rule_scripts(&dir).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), shipped);
+        assert_eq!(mode(&path), 0o444);
+
+        // A personal rule beside them is not init's to touch.
+        let personal = dir.join("mine.rhai");
+        fs::write(&personal, "fn check(cmd, cwd, input) { }").unwrap();
+        fs::set_permissions(&personal, fs::Permissions::from_mode(0o644)).unwrap();
+        write_rule_scripts(&dir).unwrap();
+        assert_eq!(mode(&personal), 0o644);
         fs::remove_dir_all(&dir).ok();
     }
 

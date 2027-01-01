@@ -261,6 +261,27 @@ pub(super) fn current_branch(cwd: &Path) -> Probe<Option<String>> {
     Ok(branch.filter(|name| name != "HEAD"))
 }
 
+/// The branch `remote` treats as its default (`develop`, `main`), as this
+/// clone last learned it, or `None` when the clone has no record of one.
+///
+/// This is `refs/remotes/<remote>/HEAD`, which `git clone` sets and `git
+/// remote set-head` updates. It is read from the local clone only: a probe
+/// on the guard's path never reaches the network.
+pub(super) fn default_branch(cwd: &Path, remote: &str) -> Probe<Option<String>> {
+    let head = format!("refs/remotes/{remote}/HEAD");
+    let args = ["symbolic-ref", "--quiet", "--short", head.as_str()];
+    match run(cwd, &args)? {
+        (0, out) => {
+            let branch = out.trim();
+            let branch = branch.strip_prefix(&format!("{remote}/")).unwrap_or(branch);
+            Ok(Some(branch.to_string()).filter(|name| !name.is_empty()))
+        }
+        // 1: the ref is not set. Fatal: not a repository.
+        (1 | GIT_FATAL, _) => Ok(None),
+        (code, _) => Err(unexpected(&args, code)),
+    }
+}
+
 /// Output of a dry-run `git clean` with the given (non-force) args, used to
 /// check whether a forced clean would actually remove anything.
 pub(super) fn clean_dry_run(cwd: &Path, extra_args: &[String]) -> Probe<String> {
@@ -371,6 +392,39 @@ mod tests {
         assert_eq!(ref_exists_as_branch(&repo, "no-such-branch"), Ok(false));
         assert_eq!(is_ancestor(&repo, "HEAD", "HEAD"), Ok(true));
         fs::remove_dir_all(&repo).ok();
+    }
+
+    #[test]
+    fn default_branch_is_what_the_clone_recorded_for_that_remote() {
+        let repo = init_repo();
+        assert_eq!(default_branch(&repo, "origin"), Ok(None), "never recorded");
+
+        run(
+            &repo,
+            &["update-ref", "refs/remotes/origin/develop", "HEAD"],
+        );
+        run(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/develop",
+            ],
+        );
+        assert_eq!(
+            default_branch(&repo, "origin"),
+            Ok(Some("develop".to_string()))
+        );
+        assert_eq!(
+            default_branch(&repo, "upstream"),
+            Ok(None),
+            "another remote"
+        );
+        fs::remove_dir_all(&repo).ok();
+
+        let plain = not_a_repo();
+        assert_eq!(default_branch(&plain, "origin"), Ok(None));
+        fs::remove_dir_all(&plain).ok();
     }
 
     #[test]

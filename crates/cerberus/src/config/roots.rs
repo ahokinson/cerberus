@@ -1,5 +1,5 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 /// Resolved once at startup and threaded explicitly into every head, rather
 /// than read from the environment deep inside each function. Keeps the
@@ -391,5 +391,370 @@ impl Paths {
     /// Which heads `cerberus guard` runs. See `config::enabled_heads`.
     pub fn config_file(&self) -> PathBuf {
         self.config_home.join("cerberus/config.toml")
+    }
+
+    /// Where Claude Code's system-level ("managed") settings file is, on
+    /// macOS and on Linux. Hooks wired there are the ones a user, project or
+    /// local `disableAllHooks` cannot switch off.
+    pub fn claude_managed_settings() -> Vec<PathBuf> {
+        CLAUDE_MANAGED_SETTINGS.iter().map(PathBuf::from).collect()
+    }
+
+    /// Everything the guard depends on to be wired and to enforce: what the
+    /// agent may read and must not write. See [`GuardPaths`].
+    pub fn guard_paths(&self) -> GuardPaths {
+        let mut roots = vec![
+            self.config_dir(),
+            self.data_dir(),
+            self.state_dir(),
+            self.hermes_plugin_dir(),
+            self.opencode_plugin_dir().join(OPENCODE_PLUGIN_FILE),
+        ];
+        roots.extend(Self::claude_managed_settings());
+        roots.extend(CODEX_SYSTEM_FILES.iter().map(PathBuf::from));
+        // A config directory that is a symlink into a dotfiles checkout is
+        // the guard's under both names: the one it is reached by, and the
+        // one a resolved path comes back as.
+        let resolved: Vec<PathBuf> = roots
+            .iter()
+            .map(|root| resolve(&root.to_string_lossy(), Path::new("/"), &self.home))
+            .collect();
+        roots.extend(resolved);
+        roots.sort();
+        roots.dedup();
+        GuardPaths {
+            roots,
+            home: self.home.clone(),
+        }
+    }
+}
+
+/// `path` as the filesystem resolves it, whether or not it exists yet: a
+/// leading `~` expanded to `home`, a relative path taken from `cwd`, `.` and
+/// `..` applied, and every symlink along the part that exists followed.
+///
+/// A rule about a path is only as good as this. Matched as typed,
+/// `rules/../config.toml`, a path through a symlinked directory, and
+/// `~/.config/…` are three different strings for one file.
+pub fn resolve(path: &str, cwd: &Path, home: &Path) -> PathBuf {
+    let expanded = match path.strip_prefix('~') {
+        Some("") => home.to_path_buf(),
+        Some(rest) if rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
+        _ => PathBuf::from(path),
+    };
+    let absolute = if expanded.is_absolute() {
+        expanded
+    } else {
+        cwd.join(expanded)
+    };
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::CurDir => {}
+            other => resolved.push(other),
+        }
+        // Past the last component that exists this fails and the rest is
+        // applied as written, which is all that can be known about a file
+        // that isn't there yet.
+        if let Ok(real) = resolved.canonicalize() {
+            resolved = real;
+        }
+    }
+    resolved
+}
+
+/// The file cerberus's opencode plugin is written as, inside opencode's
+/// plugin directory, which it shares with every other plugin.
+const OPENCODE_PLUGIN_FILE: &str = "cerberus-guard.ts";
+
+/// The system-layer files a harness reads hooks and policy from: Claude
+/// Code's managed settings (macOS, then Linux) and Codex's system layer. An
+/// agent can't normally write them, and naming them as the guard's costs
+/// nothing: a machine where it can is the one where it matters.
+const CLAUDE_MANAGED_SETTINGS: [&str; 2] = [
+    "/Library/Application Support/ClaudeCode/managed-settings.json",
+    "/etc/claude-code/managed-settings.json",
+];
+const CODEX_SYSTEM_FILES: [&str; 3] = [
+    "/etc/codex/hooks.json",
+    "/etc/codex/config.toml",
+    "/etc/codex/requirements.toml",
+];
+
+/// The harness files that wire or unwire the guard wherever they sit: in the
+/// user's home, or inside a project, where a harness reads them as project
+/// settings that can outrank the user's. Matched as the end of a path.
+const GUARD_SUFFIXES: [&str; 5] = [
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".codex/hooks.json",
+    ".codex/config.toml",
+    ".cursor/hooks.json",
+];
+
+/// The files the guard depends on, as two kinds of match.
+///
+/// `roots` are places cerberus or one of its plugins owns outright: its
+/// config, data and state directories, and the plugin files it installs.
+/// Anything at or under one belongs to the guard. They come from [`Paths`],
+/// so a checkout that merely lives in a directory called `cerberus` is not
+/// one of them, which a match on the directory's name could not tell apart.
+///
+/// The suffixes are harness files (see [`GUARD_SUFFIXES`]).
+#[derive(Clone, Debug, Default)]
+pub struct GuardPaths {
+    roots: Vec<PathBuf>,
+    home: PathBuf,
+}
+
+impl GuardPaths {
+    /// True if `path` is one of the guard's files. `path` has to be
+    /// absolute and already resolved (no `..`, no `~`, symlinks followed),
+    /// which is what [`resolve`] returns.
+    pub fn contains(&self, path: &Path) -> bool {
+        self.roots.iter().any(|root| path.starts_with(root))
+            || GUARD_SUFFIXES.iter().any(|suffix| path.ends_with(suffix))
+    }
+
+    /// The spellings of the guard's files a command line might use, for
+    /// finding one inside text that isn't a path on its own: a script passed
+    /// to an interpreter, a quoted `sh -c`. Each root as written out in
+    /// full, and relative to the home directory the three ways a shell
+    /// spells that; each suffix as it is.
+    pub fn needles(&self) -> Vec<String> {
+        let mut needles: Vec<String> = GUARD_SUFFIXES.iter().map(|s| s.to_string()).collect();
+        for root in &self.roots {
+            needles.push(root.to_string_lossy().into_owned());
+            if let Ok(under_home) = root.strip_prefix(&self.home)
+                && !self.home.as_os_str().is_empty()
+            {
+                let under_home = under_home.to_string_lossy();
+                for home in ["~", "$HOME", "${HOME}"] {
+                    needles.push(format!("{home}/{under_home}"));
+                }
+            }
+        }
+        needles
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// True if `path`, as some tool or command wrote it, resolves to one of
+    /// the guard's files when taken from `cwd`.
+    pub fn names(&self, path: &str, cwd: &Path) -> bool {
+        self.contains(&resolve(path, cwd, &self.home))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// A scratch tree that exists on disk, with its own path resolved, so a
+    /// test can compare against what [`resolve`] returns on a machine whose
+    /// temp directory is itself behind a symlink.
+    fn scratch(name: &str) -> (PathBuf, Paths) {
+        let root =
+            env::temp_dir().join(format!("cerberus-roots-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("home")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let paths = Paths {
+            state_home: root.join("home/.local/state"),
+            data_home: root.join("home/.local/share"),
+            config_home: root.join("home/.config"),
+            cache_home: root.join("home/.cache"),
+            home: root.join("home"),
+        };
+        (root, paths)
+    }
+
+    // Nothing under this exists on any machine, so nothing in it is a
+    // symlink and these resolve by their spelling alone. (`/home` would not
+    // do: on macOS it is a link.)
+    const NOWHERE: &str = "/cerberus-roots-test";
+
+    #[test]
+    fn resolve_expands_the_home_directory() {
+        let home = Path::new(NOWHERE).join("home/someone");
+        let cwd = Path::new(NOWHERE).join("work");
+        assert_eq!(resolve("~", &cwd, &home), home);
+        assert_eq!(resolve("~/a/b", &cwd, &home), home.join("a/b"));
+        // Only a leading `~` on its own component is the home directory.
+        assert_eq!(resolve("~other/a", &cwd, &home), cwd.join("~other/a"));
+        assert_eq!(resolve("a/~/b", &cwd, &home), cwd.join("a/~/b"));
+    }
+
+    #[test]
+    fn resolve_takes_a_relative_path_from_the_cwd_and_applies_dots() {
+        let root = Path::new(NOWHERE);
+        let home = root.join("home/someone");
+        let cwd = root.join("work/app");
+        assert_eq!(resolve("src/main.rs", &cwd, &home), cwd.join("src/main.rs"));
+        assert_eq!(resolve("./a/./b", &cwd, &home), cwd.join("a/b"));
+        assert_eq!(
+            resolve("../other/x", &cwd, &home),
+            root.join("work/other/x")
+        );
+        assert_eq!(
+            resolve("/cerberus-roots-test/a/../b", &cwd, &home),
+            root.join("b")
+        );
+        assert_eq!(
+            resolve("/../../cerberus-roots-test/x", &cwd, &home),
+            root.join("x"),
+            "`..` at the root stays at the root"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_follows_a_symlink_to_where_the_file_really_is() {
+        let (root, paths) = scratch("resolve-symlink");
+        let real = root.join("dotfiles/cerberus");
+        fs::create_dir_all(&real).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        // Through the link to a file that exists, and to one that does not.
+        fs::write(real.join("config.toml"), "").unwrap();
+        assert_eq!(
+            resolve("link/config.toml", &root, &paths.home),
+            real.join("config.toml")
+        );
+        assert_eq!(
+            resolve("link/rules/new.rhai", &root, &paths.home),
+            real.join("rules/new.rhai")
+        );
+        // `..` after a link leaves from the link's target, as the kernel does.
+        assert_eq!(
+            resolve("link/../x", &root, &paths.home),
+            root.join("dotfiles/x")
+        );
+    }
+
+    #[test]
+    fn the_guards_own_directories_and_plugin_files_are_guard_paths() {
+        let (_, paths) = scratch("guard-roots");
+        let guard = paths.guard_paths();
+        for inside in [
+            paths.config_file(),
+            paths.rule_scripts_dir().join("git-safety.rhai"),
+            paths.cupcake_policies_dir().join("x.rego"),
+            paths.tirith_overlay_policy_file(),
+            paths.repo_snapshot_dir("00ff").join("judgements/x.rhai"),
+            paths.health_file(),
+            paths.database_file(),
+            paths.hermes_plugin_dir().join("plugin.py"),
+            paths.opencode_plugin_dir().join("cerberus-guard.ts"),
+            paths.config_dir(),
+        ] {
+            assert!(guard.contains(&inside), "{}", inside.display());
+        }
+        for outside in [
+            paths.home.join("work/app/src/main.rs"),
+            paths.config_home.join("other-tool/config.toml"),
+            paths.opencode_plugin_dir().join("someone-elses.ts"),
+            // A checkout that merely lives in a directory of the same name.
+            paths
+                .home
+                .join("Developer/cerberus/crates/cerberus/rules/x.rhai"),
+            paths.config_home.join("cerberus-notes/x"),
+        ] {
+            assert!(!guard.contains(&outside), "{}", outside.display());
+        }
+    }
+
+    #[test]
+    fn a_harness_settings_file_is_a_guard_path_wherever_it_sits() {
+        let (_, paths) = scratch("guard-suffixes");
+        let guard = paths.guard_paths();
+        for wiring in [
+            paths.claude_settings_json(),
+            paths.codex_hooks_json(),
+            paths.codex_config_toml(),
+            paths.cursor_hooks_json(),
+            paths.home.join("work/app/.claude/settings.json"),
+            paths.home.join("work/app/.claude/settings.local.json"),
+            paths.home.join("work/app/.codex/config.toml"),
+            PathBuf::from("/etc/codex/hooks.json"),
+            PathBuf::from("/etc/claude-code/managed-settings.json"),
+        ] {
+            assert!(guard.contains(&wiring), "{}", wiring.display());
+        }
+        for not_wiring in [
+            paths.home.join(".claude/CLAUDE.md"),
+            paths.home.join(".claude/settings.json.bak"),
+            paths.home.join("work/app/settings.json"),
+            paths.home.join("work/x.claude/settings.json"),
+            paths.home.join(".codex/history.jsonl"),
+        ] {
+            assert!(!guard.contains(&not_wiring), "{}", not_wiring.display());
+        }
+    }
+
+    #[test]
+    fn names_resolves_before_it_matches() {
+        let (root, paths) = scratch("guard-names");
+        let guard = paths.guard_paths();
+        let cwd = root.join("home/work");
+        assert!(guard.names("~/.config/cerberus/config.toml", &cwd));
+        assert!(guard.names("../.config/cerberus/rules/x.rhai", &cwd));
+        assert!(guard.names(".claude/settings.local.json", &cwd));
+        assert!(guard.names("src/../.claude/settings.json", &cwd));
+        assert!(!guard.names("src/main.rs", &cwd));
+        assert!(!guard.names("~/.config/other/config.toml", &cwd));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_directory_behind_a_symlink_is_the_guards_under_both_names() {
+        let (root, paths) = scratch("guard-symlinked-config");
+        let real = root.join("dotfiles/cerberus");
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(&paths.config_home).unwrap();
+        std::os::unix::fs::symlink(&real, paths.config_dir()).unwrap();
+
+        let guard = paths.guard_paths();
+        assert!(guard.names("~/.config/cerberus/config.toml", &root));
+        assert!(
+            guard.names(&real.join("config.toml").to_string_lossy(), &root),
+            "the place the link points at"
+        );
+    }
+
+    #[test]
+    fn needles_spell_each_root_the_ways_a_command_line_would() {
+        let (_, paths) = scratch("guard-needles");
+        let needles = paths.guard_paths().needles();
+        let config = paths.config_dir().to_string_lossy().into_owned();
+        for expected in [
+            config.as_str(),
+            "~/.config/cerberus",
+            "$HOME/.config/cerberus",
+            "${HOME}/.config/cerberus",
+            "~/.local/state/cerberus",
+            "~/.hermes/plugins/cerberus",
+            ".claude/settings.json",
+            ".codex/hooks.json",
+            "/etc/codex/hooks.json",
+        ] {
+            assert!(
+                needles.iter().any(|n| n == expected),
+                "{expected} in {needles:?}"
+            );
+        }
+        assert!(
+            !needles
+                .iter()
+                .any(|n| n.starts_with("~/") && n.contains("/etc/")),
+            "a root outside the home directory has no home-relative spelling"
+        );
     }
 }

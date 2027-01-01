@@ -127,14 +127,7 @@ fn decide(paths: &Paths, read_event: impl FnOnce() -> String) -> Option<String> 
         let cwd: PathBuf = str_field(input, "cwd")
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        // What cupcake is handed is the canonical event, the only shape
-        // cerberus's own Rego policies (and cupcake's `--harness claude`
-        // store) understand.
-        let call = ToolCall {
-            input,
-            raw: &input.to_string(),
-            cwd: &cwd,
-        };
+        let call = ToolCall { input, cwd: &cwd };
         let Some(Objection {
             head,
             output,
@@ -258,7 +251,6 @@ mod tests {
             heads,
             &ToolCall {
                 input: &input,
-                raw: "",
                 cwd: Path::new("/"),
             },
         )

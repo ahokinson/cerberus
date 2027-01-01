@@ -1,4 +1,5 @@
 use super::{environment, git, shell, tool};
+use crate::config::GuardPaths;
 use crate::process::command_exists;
 use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, ImmutableString, Map, Scope};
 use serde_json::Value;
@@ -40,11 +41,15 @@ fn dynamic_to_json(value: &Dynamic) -> Value {
 /// flags, classifying checkout/switch/restore flags) stays in Rust and is
 /// exposed pre-structured (`git_invocations`, `git_parse_checkout_args`) so
 /// scripts only have to express situational judgement.
-pub fn build_engine() -> Engine {
+///
+/// `guard` is the set of files the guard itself depends on. The natives that
+/// answer "does this call touch one of them" are closed over it, so a script
+/// asks without knowing where those files are on this machine.
+pub fn build_engine(guard: &GuardPaths) -> Engine {
     let mut engine = Engine::new();
     // A script that never finishes would hang every guarded tool call. Past
-    // this it errors, which fails open for that script alone (see
-    // `evaluate`), so a looping repo or source script costs only itself.
+    // this it errors, and `evaluate` reports it as a script that could not
+    // be evaluated.
     engine.set_max_operations(5_000_000);
 
     // A field the event doesn't carry reads as `()` at any depth. Rhai
@@ -77,6 +82,30 @@ pub fn build_engine() -> Engine {
     engine.register_fn("tool_url", |input: Dynamic| -> String {
         tool::url(&dynamic_to_json(&input)).unwrap_or_default()
     });
+
+    // The two questions a rule asks about the guard's own files: which of
+    // them does this tool call name, and which would this command line
+    // write. Both resolve paths from `cwd` first, and both answer with the
+    // paths as the call spelled them, so a rule has something to quote. An
+    // empty array means none.
+    let named = guard.clone();
+    engine.register_fn(
+        "guard_paths_named",
+        move |input: Dynamic, cwd: &str| -> Array {
+            array_from_strings(tool::guard_paths_named(
+                &dynamic_to_json(&input),
+                Path::new(cwd),
+                &named,
+            ))
+        },
+    );
+    let written = guard.clone();
+    engine.register_fn(
+        "guard_paths_written",
+        move |cmd: &str, cwd: &str| -> Array {
+            array_from_strings(shell::guard_paths_written(cmd, Path::new(cwd), &written))
+        },
+    );
 
     // Turns an invocation's `dir` (from `git -C` or a `cd`) into the
     // directory the command really runs in. Empty means "no change", so the
@@ -152,6 +181,15 @@ pub fn build_engine() -> Engine {
     engine.register_fn("git_current_branch", |cwd: &str| -> Raised<String> {
         raise(git::current_branch(Path::new(cwd))).map(Option::unwrap_or_default)
     });
+
+    // The branch a remote treats as its default, as the clone last recorded
+    // it; empty when it has no record.
+    engine.register_fn(
+        "git_default_branch",
+        |cwd: &str, remote: &str| -> Raised<String> {
+            raise(git::default_branch(Path::new(cwd), remote)).map(Option::unwrap_or_default)
+        },
+    );
 
     engine.register_fn(
         "git_clean_dry_run",
@@ -264,7 +302,7 @@ fn compile(engine: &Engine, path: &Path) -> Result<(String, AST), String> {
 /// broken script is named at the next check rather than discovered as a
 /// string of denied calls.
 pub fn compile_errors(dir: &Path) -> Vec<String> {
-    let engine = build_engine();
+    let engine = build_engine(&GuardPaths::default());
     rule_files(dir)
         .into_iter()
         .filter_map(|path| compile(&engine, &path).err())
@@ -286,12 +324,13 @@ pub fn compile_errors(dir: &Path) -> Vec<String> {
 /// is an allow. The caller decides what a rule that can't run costs; this
 /// only refuses to report it as a rule that had no objection.
 pub fn evaluate(
+    guard: &GuardPaths,
     dir: &Path,
     cmd: &str,
     cwd: &Path,
     input: &Value,
 ) -> Result<Option<String>, String> {
-    let engine = build_engine();
+    let engine = build_engine(guard);
     let rules = load_rules(&engine, dir)?;
     if rules.is_empty() {
         return Ok(None);
@@ -324,14 +363,11 @@ mod tests {
 
     #[test]
     fn shipped_rule_scripts_compile() {
-        let engine = build_engine();
-        for src in [
-            include_str!("../../../rules/git-safety.rhai"),
-            include_str!("../../../rules/environment-awareness.rhai"),
-            include_str!("../../../rules/release-hygiene.rhai"),
-            include_str!("../../../rules/sandbox-integrity.rhai"),
-        ] {
-            engine.compile(src).unwrap();
+        let engine = build_engine(&GuardPaths::default());
+        for (file, src) in crate::embedded::RULES {
+            engine
+                .compile(src)
+                .unwrap_or_else(|e| panic!("{file} does not compile: {e}"));
         }
     }
 
@@ -339,12 +375,30 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rules")
     }
 
+    /// The home directory the tests' guard paths hang off. Nothing under it
+    /// exists, so nothing in it is a symlink.
+    const HOME: &str = "/cerberus-engine-test/home/someone";
+
+    /// The guard's files for a machine whose home directory is [`HOME`],
+    /// with the default layout under it.
+    fn guard() -> GuardPaths {
+        let home = PathBuf::from(HOME);
+        crate::config::Paths {
+            state_home: home.join(".local/state"),
+            data_home: home.join(".local/share"),
+            config_home: home.join(".config"),
+            cache_home: home.join(".cache"),
+            home,
+        }
+        .guard_paths()
+    }
+
     /// The deny reason, or `None` for an allow. Nearly every test here is
     /// about what a rule decides, so a rule that could not be evaluated at
     /// all is a test failure; the few tests about exactly that call
     /// `super::evaluate` and look at the error.
     fn evaluate(dir: &Path, cmd: &str, cwd: &Path, input: &Value) -> Option<String> {
-        super::evaluate(dir, cmd, cwd, input)
+        super::evaluate(&guard(), dir, cmd, cwd, input)
             .unwrap_or_else(|why| panic!("a rule could not be evaluated: {why}"))
     }
 
@@ -825,7 +879,7 @@ mod tests {
         let dir = tempdir(name);
         write_rule(&dir, filename, src);
         let input = serde_json::json!({});
-        let result = super::evaluate(&dir, "ls -la", Path::new("/tmp"), &input);
+        let result = super::evaluate(&guard(), &dir, "ls -la", Path::new("/tmp"), &input);
         fs::remove_dir_all(&dir).ok();
         result.expect_err("a script that cannot be evaluated must not read as an allow")
     }
@@ -873,7 +927,7 @@ mod tests {
             r#"fn check(cmd, cwd, input) { "Blocked (TEST-002)" }"#,
         );
         let input = serde_json::json!({});
-        let why = super::evaluate(&dir, "ls -la", Path::new("/tmp"), &input).unwrap_err();
+        let why = super::evaluate(&guard(), &dir, "ls -la", Path::new("/tmp"), &input).unwrap_err();
         assert!(
             why.starts_with("rule script bad.rhai does not compile ("),
             "{why}"
@@ -906,7 +960,7 @@ mod tests {
         let dir = tempdir("unreadable");
         fs::create_dir_all(dir.join("locked.rhai")).unwrap();
         let input = serde_json::json!({});
-        let why = super::evaluate(&dir, "ls", Path::new("/tmp"), &input).unwrap_err();
+        let why = super::evaluate(&guard(), &dir, "ls", Path::new("/tmp"), &input).unwrap_err();
         assert!(
             why.starts_with("rule script locked.rhai could not be read ("),
             "{why}"
@@ -926,7 +980,7 @@ mod tests {
         );
         let elsewhere = tempdir("probe-raises-cwd");
         let input = serde_json::json!({});
-        let why = super::evaluate(&dir, "ls", &elsewhere, &input).unwrap_err();
+        let why = super::evaluate(&guard(), &dir, "ls", &elsewhere, &input).unwrap_err();
         assert!(why.contains("`git status` exited with code 128"), "{why}");
         fs::remove_dir_all(&dir).ok();
         fs::remove_dir_all(&elsewhere).ok();
@@ -1004,6 +1058,81 @@ mod tests {
         let bare_input = serde_json::json!({});
         assert_eq!(evaluate(&dir, "ls", Path::new("/tmp"), &bare_input), None);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_script_can_ask_which_of_the_guards_files_a_call_names_or_writes() {
+        let dir = tempdir("guard-natives");
+        write_rule(
+            &dir,
+            "guard.rhai",
+            r#"
+            fn check(cmd, cwd, input) {
+                let named = guard_paths_named(input, cwd);
+                if named.len() > 0 { return `named ${named[0]}`; }
+                let written = guard_paths_written(cmd, cwd);
+                if written.len() > 0 { return `written ${written[0]}`; }
+            }
+            "#,
+        );
+        let cwd = Path::new(HOME).join("work/app");
+        let write = |file_path: &str| serde_json::json!({ "tool_name": "Write", "tool_input": { "file_path": file_path } });
+        let bash = serde_json::json!({ "tool_name": "Bash", "tool_input": {} });
+
+        assert_eq!(
+            evaluate(&dir, "", &cwd, &write("../../.config/cerberus/config.toml")).as_deref(),
+            Some("named ../../.config/cerberus/config.toml")
+        );
+        assert_eq!(evaluate(&dir, "", &cwd, &write("src/main.rs")), None);
+        assert_eq!(
+            evaluate(&dir, "echo x > .claude/settings.local.json", &cwd, &bash).as_deref(),
+            Some("written .claude/settings.local.json")
+        );
+        assert_eq!(
+            evaluate(&dir, "cat ~/.claude/settings.json", &cwd, &bash),
+            None
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_script_can_ask_for_a_remotes_default_branch() {
+        let dir = tempdir("default-branch-native");
+        write_rule(
+            &dir,
+            "branch.rhai",
+            r#"fn check(cmd, cwd, input) { `default:${git_default_branch(cwd, "origin")}` }"#,
+        );
+        let repo = init_git_repo();
+        let input = empty_input();
+        assert_eq!(
+            evaluate(&dir, "", &repo, &input).as_deref(),
+            Some("default:")
+        );
+
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["update-ref", "refs/remotes/origin/develop", "HEAD"]);
+        git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/develop",
+        ]);
+        assert_eq!(
+            evaluate(&dir, "", &repo, &input).as_deref(),
+            Some("default:develop")
+        );
+        fs::remove_dir_all(&dir).ok();
+        fs::remove_dir_all(&repo).ok();
     }
 
     #[test]

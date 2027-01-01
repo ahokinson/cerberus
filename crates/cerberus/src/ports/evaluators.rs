@@ -6,8 +6,6 @@ use std::path::Path;
 pub struct ToolCall<'a> {
     /// The canonical (Claude-shaped) hook event.
     pub input: &'a Value,
-    /// The same event as text, which is what cupcake is handed.
-    pub raw: &'a str,
     pub cwd: &'a Path,
 }
 

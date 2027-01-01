@@ -23,7 +23,29 @@ fn print_warnings(warnings: &[String]) {
     }
 }
 
+/// True for the actions that change what every guarded call is judged by:
+/// installing a source's rules, removing them, or applying an update.
+/// Listing, and fetching to see what an update holds, change nothing.
+fn changes_the_rules(action: &SourceCommand) -> bool {
+    match action {
+        SourceCommand::Add { .. } | SourceCommand::Remove { .. } => true,
+        SourceCommand::Sync { yes, .. } => *yes,
+        SourceCommand::List => false,
+    }
+}
+
 pub fn run(paths: &Paths, action: SourceCommand) -> i32 {
+    // The same gate as `trust`: an agent's shell has no terminal. Removing a
+    // source drops rules as surely as deleting their files would, and adding
+    // one runs someone else's scripts on every call, so both are a person's
+    // to do.
+    if changes_the_rules(&action) && !super::at_a_terminal() {
+        eprintln!(
+            "this cerberus source command needs a terminal: it changes the rules every guarded \
+             tool call is judged by, and that is a human's call. Run it yourself."
+        );
+        return 1;
+    }
     match action {
         SourceCommand::Add {
             spec,

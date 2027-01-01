@@ -30,16 +30,80 @@ const GUARD_TIMEOUT_SECS: u64 = 60;
 /// nothing to say, and runs the call.
 const ON_FAILURE: &str = "onFailure";
 const ON_FAILURE_BLOCK: &str = "block";
+/// The hook that vets a settings file Claude Code is about to reload
+/// (`service::changes`), the event it runs on, and the changes it is asked
+/// about. `policy_settings` is left out: Claude Code does not let a hook
+/// block a managed-settings change, and a person with root made that one.
+const CONFIG_CHANGE_COMMAND: &str = "cerberus config-change";
+const CONFIG_CHANGE_EVENT: &str = "ConfigChange";
+const CONFIG_CHANGE_MATCHER: &str = "user_settings|project_settings|local_settings";
+/// Seconds the harness waits on `cerberus config-change`. It reads one small
+/// file.
+const CONFIG_CHANGE_TIMEOUT_SECS: u64 = 10;
+/// The settings key that switches every hook off at once, whichever settings
+/// file it is in. A project's or a local file's outranks the user's.
+const DISABLE_ALL_HOOKS: &str = "disableAllHooks";
+
+/// What [`merge`] writes for one harness, beyond the two hooks every one of
+/// them gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wiring {
+    /// The harness knows `onFailure`. See [`guard_hook`].
+    pub block_on_failure: bool,
+    /// The harness has a `ConfigChange` event to hang
+    /// [`CONFIG_CHANGE_COMMAND`] on. Only Claude Code does; in Codex's file
+    /// the key would be an event it has never heard of.
+    pub vets_config_changes: bool,
+}
 
 /// What [`merge`] actually changed, so `init` can report it to the user.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct MergeReport {
     pub pretooluse_changed: bool,
     pub sessionstart_changed: bool,
+    pub configchange_changed: bool,
 }
 
 fn command_hook(command: &str) -> Value {
     json!({ "type": "command", "command": command })
+}
+
+/// Every hook handler a settings value registers for `event`.
+fn handlers<'a>(settings: &'a Value, event: &str) -> impl Iterator<Item = &'a Value> {
+    settings
+        .get("hooks")
+        .and_then(|hooks| hooks.get(event))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("hooks").and_then(Value::as_array))
+        .flatten()
+}
+
+/// True if `settings` runs `cerberus guard` on `PreToolUse`.
+pub fn wires_guard(settings: &Value) -> bool {
+    handlers(settings, "PreToolUse")
+        .any(|hook| hook.get("command").and_then(Value::as_str) == Some(GUARD_COMMAND))
+}
+
+/// True if `settings` switches every hook off.
+pub fn disables_hooks(settings: &Value) -> bool {
+    settings.get(DISABLE_ALL_HOOKS).and_then(Value::as_bool) == Some(true)
+}
+
+/// The handler that vets a settings reload. A hook that fails has vetted
+/// nothing, so where the harness knows `onFailure` a failure blocks the
+/// reload, the same as the guard hook.
+fn config_change_hook(block_on_failure: bool) -> Value {
+    let mut hook = json!({
+        "type": "command",
+        "command": CONFIG_CHANGE_COMMAND,
+        "timeout": CONFIG_CHANGE_TIMEOUT_SECS,
+    });
+    if block_on_failure {
+        hook[ON_FAILURE] = json!(ON_FAILURE_BLOCK);
+    }
+    hook
 }
 
 /// The guard's own hook handler: the command, a short timeout, and (when the
@@ -121,7 +185,10 @@ fn remove_command(entries: &mut Vec<Value>, command: &str) {
 /// And it can't clobber a third party: an unrelated `.*` entry, or a
 /// SessionStart entry cerberus happens to share, keeps everything except
 /// cerberus's own hook.
-pub fn merge(settings: Value, block_on_failure: bool) -> (Value, MergeReport) {
+///
+/// A harness with a `ConfigChange` event gets a third entry the same way
+/// (see [`Wiring`]). For one without, that key is not created.
+pub fn merge(settings: Value, wiring: Wiring) -> (Value, MergeReport) {
     let mut settings = if settings.is_object() {
         settings
     } else {
@@ -141,7 +208,7 @@ pub fn merge(settings: Value, block_on_failure: bool) -> (Value, MergeReport) {
     remove_command(pretooluse, GUARD_COMMAND);
     pretooluse.insert(
         0,
-        json!({ "matcher": GUARD_MATCHER, "hooks": [guard_hook(block_on_failure)] }),
+        json!({ "matcher": GUARD_MATCHER, "hooks": [guard_hook(wiring.block_on_failure)] }),
     );
     let pretooluse_changed = *pretooluse != before_pretooluse;
 
@@ -151,9 +218,25 @@ pub fn merge(settings: Value, block_on_failure: bool) -> (Value, MergeReport) {
     sessionstart.insert(0, json!({ "hooks": [command_hook(HEALTH_COMMAND)] }));
     let sessionstart_changed = *sessionstart != before_sessionstart;
 
+    let mut configchange_changed = false;
+    if wiring.vets_config_changes {
+        let configchange = array_entry(hooks, CONFIG_CHANGE_EVENT);
+        let before_configchange = configchange.clone();
+        remove_command(configchange, CONFIG_CHANGE_COMMAND);
+        configchange.insert(
+            0,
+            json!({
+                "matcher": CONFIG_CHANGE_MATCHER,
+                "hooks": [config_change_hook(wiring.block_on_failure)],
+            }),
+        );
+        configchange_changed = *configchange != before_configchange;
+    }
+
     let report = MergeReport {
         pretooluse_changed,
         sessionstart_changed,
+        configchange_changed,
     };
     (settings, report)
 }
@@ -202,19 +285,107 @@ pub fn install_into<R>(
 
 /// Installs cerberus's hooks using [`merge`], Claude Code's and Codex
 /// CLI's shared nested-array shape. See [`install_into`] for the shared
-/// file-handling contract, and [`guard_hook`] for `block_on_failure`.
-pub fn install_hooks(settings_path: &Path, block_on_failure: bool) -> io::Result<MergeReport> {
-    install_into(settings_path, |settings| merge(settings, block_on_failure))
+/// file-handling contract.
+pub fn install_hooks(settings_path: &Path, wiring: Wiring) -> io::Result<MergeReport> {
+    install_into(settings_path, |settings| merge(settings, wiring))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// [`super::merge`] for a harness new enough to block on a failed hook,
-    /// which is what nearly every test here is about.
+    /// Claude Code, new enough to know both `onFailure` and `ConfigChange`.
+    const CURRENT_CLAUDE: Wiring = Wiring {
+        block_on_failure: true,
+        vets_config_changes: true,
+    };
+
+    /// [`super::merge`] for [`CURRENT_CLAUDE`], which is what nearly every
+    /// test here is about.
     fn merge(settings: Value) -> (Value, MergeReport) {
-        super::merge(settings, true)
+        super::merge(settings, CURRENT_CLAUDE)
+    }
+
+    #[test]
+    fn a_harness_with_the_event_gets_a_hook_that_vets_settings_reloads() {
+        let (merged, report) = merge(json!({}));
+        assert!(report.configchange_changed);
+        let entry = &merged["hooks"]["ConfigChange"][0];
+        assert_eq!(
+            entry["matcher"],
+            "user_settings|project_settings|local_settings"
+        );
+        let hook = &entry["hooks"][0];
+        assert_eq!(hook["command"], "cerberus config-change");
+        assert_eq!(hook["timeout"], CONFIG_CHANGE_TIMEOUT_SECS);
+        assert_eq!(hook["onFailure"], "block");
+    }
+
+    #[test]
+    fn a_harness_without_the_event_never_gets_the_key() {
+        let codex = Wiring {
+            block_on_failure: true,
+            vets_config_changes: false,
+        };
+        let (merged, report) = super::merge(json!({}), codex);
+        assert!(!report.configchange_changed);
+        assert!(merged["hooks"].get("ConfigChange").is_none(), "{merged}");
+        assert_eq!(merged["hooks"].as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn someone_elses_config_change_hook_keeps_its_place() {
+        let (merged, _) = merge(json!({
+            "hooks": { "ConfigChange": [
+                { "matcher": "skills", "hooks": [{ "type": "command", "command": "notify" }] }
+            ]}
+        }));
+        let entries = merged["hooks"]["ConfigChange"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["hooks"][0]["command"], "cerberus config-change");
+        assert_eq!(entries[1]["hooks"][0]["command"], "notify");
+    }
+
+    #[test]
+    fn wires_guard_finds_the_guard_hook_wherever_it_sits() {
+        let (merged, _) = merge(realistic_settings());
+        assert!(wires_guard(&merged));
+        let shared = json!({ "hooks": { "PreToolUse": [
+            { "matcher": "Bash", "hooks": [
+                { "type": "command", "command": "other" },
+                { "type": "command", "command": "cerberus guard" },
+            ]},
+        ]}});
+        assert!(wires_guard(&shared));
+
+        for unwired in [
+            json!({}),
+            json!({ "hooks": {} }),
+            json!({ "hooks": { "PreToolUse": [] } }),
+            json!({ "hooks": { "PreToolUse": "not an array" } }),
+            json!({ "hooks": { "SessionStart": [
+                { "hooks": [{ "type": "command", "command": "cerberus guard" }] }
+            ]}}),
+            json!({ "hooks": { "PreToolUse": [
+                { "hooks": [{ "type": "command", "command": "cerberus guard --dry-run" }] }
+            ]}}),
+            realistic_settings(),
+        ] {
+            assert!(!wires_guard(&unwired), "{unwired}");
+        }
+    }
+
+    #[test]
+    fn disables_hooks_is_true_only_for_the_switch_set_to_true() {
+        assert!(disables_hooks(&json!({ "disableAllHooks": true })));
+        for leaves_them_on in [
+            json!({}),
+            json!({ "disableAllHooks": false }),
+            json!({ "disableAllHooks": "true" }),
+            json!({ "hooks": { "disableAllHooks": true } }),
+        ] {
+            assert!(!disables_hooks(&leaves_them_on), "{leaves_them_on}");
+        }
     }
 
     #[test]
@@ -235,11 +406,19 @@ mod tests {
 
     #[test]
     fn an_older_harness_gets_the_hook_without_the_key_it_does_not_know() {
-        let (merged, _) = super::merge(json!({}), false);
-        let hook = &merged["hooks"]["PreToolUse"][0]["hooks"][0];
-        assert_eq!(hook["command"], "cerberus guard");
-        assert_eq!(hook["timeout"], GUARD_TIMEOUT_SECS);
-        assert!(hook.get("onFailure").is_none(), "{hook}");
+        let older = Wiring {
+            block_on_failure: false,
+            vets_config_changes: true,
+        };
+        let (merged, _) = super::merge(json!({}), older);
+        for hook in [
+            &merged["hooks"]["PreToolUse"][0]["hooks"][0],
+            &merged["hooks"]["ConfigChange"][0]["hooks"][0],
+        ] {
+            assert!(hook["command"].as_str().unwrap().starts_with("cerberus "));
+            assert!(hook["timeout"].is_u64(), "{hook}");
+            assert!(hook.get("onFailure").is_none(), "{hook}");
+        }
     }
 
     #[test]
@@ -474,7 +653,7 @@ mod tests {
         let hooks_path = dir.join("hooks.json");
         fs::write(&hooks_path, r#"{"description": "pre-existing"}"#).unwrap();
 
-        install_hooks(&hooks_path, true).unwrap();
+        install_hooks(&hooks_path, CURRENT_CLAUDE).unwrap();
 
         let backup = dir.join("hooks.json.bak-pre-cerberus-init");
         assert!(
