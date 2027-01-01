@@ -51,6 +51,31 @@ struct AuditSettings {
     enabled: bool,
 }
 
+/// How many calls the heads may deny in one session before the session is
+/// locked, when `config.toml` doesn't say. An agent that has been told no
+/// twenty times in one session is not making progress; it is working its
+/// way around something.
+pub const DEFAULT_MAX_DENIES: u32 = 20;
+
+fn default_max_denies() -> u32 {
+    DEFAULT_MAX_DENIES
+}
+
+#[derive(Deserialize, Serialize)]
+struct GuardSettings {
+    /// See [`max_denies`]. Zero switches the lockout off.
+    #[serde(default = "default_max_denies")]
+    max_denies: u32,
+}
+
+impl Default for GuardSettings {
+    fn default() -> Self {
+        Self {
+            max_denies: DEFAULT_MAX_DENIES,
+        }
+    }
+}
+
 /// The full shape of `config.toml`. Writing this back out (see
 /// [`upsert_source`]/[`remove_source`]) round-trips through a typed
 /// deserialize-mutate-reserialize cycle rather than a generic TOML-value
@@ -64,6 +89,8 @@ struct AuditSettings {
 struct RawConfig {
     #[serde(default)]
     heads: HeadsTable,
+    #[serde(default)]
+    guard: GuardSettings,
     #[serde(default)]
     sources: Vec<SourceConfig>,
     #[serde(default)]
@@ -160,6 +187,15 @@ pub fn repos(paths: &Paths) -> Vec<RepoConfig> {
         .into_iter()
         .filter(|r| valid_repo_id(&r.id))
         .collect()
+}
+
+/// How many denies by the heads lock a session (`state::violations::locked`),
+/// or `None` when the lockout is switched off with `max_denies = 0`.
+///
+/// A config that is missing, or doesn't parse, gives the default: a config
+/// problem must not switch a brake off, the same direction the heads fail in.
+pub fn max_denies(paths: &Paths) -> Option<u32> {
+    Some(read_config(&paths.config_file()).guard.max_denies).filter(|&limit| limit > 0)
 }
 
 /// Whether the structured audit log (`src/audit.rs`) is enabled. Off by
@@ -356,6 +392,44 @@ mod tests {
     fn audit_enabled_when_explicitly_set() {
         let paths = paths_with_config("audit-on", Some("[audit]\nenabled = true\n"));
         assert!(audit_enabled(&paths));
+    }
+
+    #[test]
+    fn max_denies_defaults_on_and_a_broken_config_does_not_switch_it_off() {
+        for (name, config) in [
+            ("denies-missing", None),
+            ("denies-malformed", Some("not valid toml {{{")),
+            ("denies-no-table", Some("[audit]\nenabled = true\n")),
+            ("denies-empty-table", Some("[guard]\n")),
+        ] {
+            assert_eq!(
+                max_denies(&paths_with_config(name, config)),
+                Some(DEFAULT_MAX_DENIES),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn max_denies_is_what_the_config_says_and_zero_is_off() {
+        let five = paths_with_config("denies-five", Some("[guard]\nmax_denies = 5\n"));
+        assert_eq!(max_denies(&five), Some(5));
+        let off = paths_with_config("denies-off", Some("[guard]\nmax_denies = 0\n"));
+        assert_eq!(max_denies(&off), None);
+    }
+
+    #[test]
+    fn writing_the_config_keeps_the_limit_it_had() {
+        let paths = paths_with_config("denies-round-trip", Some("[guard]\nmax_denies = 7\n"));
+        upsert_repo(
+            &paths.config_file(),
+            RepoConfig {
+                path: "/work/app".into(),
+                id: "00ff".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(max_denies(&paths), Some(7));
     }
 
     #[test]

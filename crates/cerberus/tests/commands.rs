@@ -495,9 +495,102 @@ fn guard_counts_a_deny_per_session_and_violations_prints_it() {
     }
 
     let counts = sb.run(&["violations", "s1"]);
-    assert_eq!(stdout(&counts), "risk=0\npolicy=0\njudgement=2\n");
+    assert_eq!(stdout(&counts), "risk=0\npolicy=0\njudgement=2\ngate=0\n");
     let other = sb.run(&["violations", "never-seen"]);
-    assert_eq!(stdout(&other), "risk=0\npolicy=0\njudgement=0\n");
+    assert_eq!(stdout(&other), "risk=0\npolicy=0\njudgement=0\ngate=0\n");
+}
+
+/// A sandbox whose guard is enforcing, that locks a session after `limit`
+/// denies, with a rule that denies any command containing `boom`.
+fn tripwired(name: &str, limit: u32) -> Sandbox {
+    let sb = Sandbox::new(name);
+    sb.judgement_only(false);
+    let config = sb.root.join("config/cerberus/config.toml");
+    let with_limit = format!("{}\n[guard]\nmax_denies = {limit}\n", read(&config));
+    fs::write(config, with_limit).unwrap();
+    fs::write(
+        sb.root.join("config/cerberus/rules/tripwire.rhai"),
+        r#"fn check(cmd, cwd, input) { if cmd.contains("boom") { "Blocked (T-001): boom" } }"#,
+    )
+    .unwrap();
+    sb
+}
+
+/// Denies session `s1` twice, which is the limit `tripwired(_, 2)` sets.
+fn lock_s1(sb: &Sandbox) {
+    for reworded in ["boom", "boom --again"] {
+        let reason = guard_call(sb, &sb.root, reworded);
+        assert!(reason.contains("Blocked (T-001): boom"), "{reason}");
+        assert!(reason.contains("Do not retry this call"), "{reason}");
+    }
+}
+
+#[test]
+fn a_session_that_keeps_being_denied_is_locked_and_the_agent_cannot_unlock_it() {
+    let sb = tripwired("lockout", 2);
+    assert!(guard_call(&sb, &sb.root, "ls").trim().is_empty());
+    lock_s1(&sb);
+
+    let locked = decision_for(&sb, BASH_LS);
+    assert_eq!(locked["permissionDecision"], "deny");
+    let reason = locked["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.contains("this session is locked"), "{reason}");
+    assert!(reason.contains("`cerberus unlock s1`"), "{reason}");
+    assert!(reason.contains("set the goal to blocked"), "{reason}");
+
+    // What reads, and what ends the run, still goes through.
+    let read_call = r#"{"session_id":"s1","tool_name":"Read","tool_input":{"file_path":"/w/a"}}"#;
+    let stop = r#"{"session_id":"s1","tool_name":"ScheduleWakeup","tool_input":{"stop":true}}"#;
+    for allowed in [read_call, stop] {
+        let out = sb.run_with_stdin(&["guard"], allowed);
+        assert!(stdout(&out).trim().is_empty(), "{allowed}");
+    }
+    // So does another session.
+    let other = r#"{"session_id":"s2","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
+    assert!(
+        stdout(&sb.run_with_stdin(&["guard"], other))
+            .trim()
+            .is_empty()
+    );
+
+    assert_eq!(
+        stdout(&sb.run(&["violations", "s1"])),
+        "risk=0\npolicy=0\njudgement=2\ngate=1\n"
+    );
+
+    // An agent's shell has no terminal, so it cannot lift its own lock.
+    let refused = sb.run(&["unlock", "s1"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(stderr(&refused).contains("needs a terminal"));
+    assert!(stderr(&refused).contains("a human's call"));
+    assert_eq!(decision_for(&sb, BASH_LS)["permissionDecision"], "deny");
+}
+
+#[test]
+fn a_person_at_a_terminal_unlocks_a_session() {
+    let sb = tripwired("unlock", 2);
+    lock_s1(&sb);
+    assert_eq!(decision_for(&sb, BASH_LS)["permissionDecision"], "deny");
+
+    let unlocked = sb.as_a_human(&["unlock", "s1"]);
+    assert!(unlocked.status.success(), "{}", stderr(&unlocked));
+    // Two the rule denied, and one the lock did.
+    assert!(
+        stdout(&unlocked).contains("forgot 3 denied call(s); it is unlocked"),
+        "{}",
+        stdout(&unlocked)
+    );
+    assert!(guard_call(&sb, &sb.root, "ls").trim().is_empty());
+
+    let nothing = sb.as_a_human(&["unlock", "s1"]);
+    assert!(nothing.status.success());
+    assert!(stdout(&nothing).contains("nothing was locked"));
+
+    let db = sb.root.join("state/cerberus/cerberus.db");
+    fs::write(&db, "this is not a database").unwrap();
+    let broken = sb.as_a_human(&["unlock", "s1"]);
+    assert_eq!(broken.status.code(), Some(1));
+    assert!(stderr(&broken).contains("couldn't read the state database"));
 }
 
 #[test]
@@ -1187,6 +1280,19 @@ fn guard_runs_risk_and_policy_through_the_tools_it_finds() {
         ask["hookSpecificOutput"]["permissionDecisionReason"],
         "CERB-POL-002: fake"
     );
+    // Codex cannot put a question to anyone: it reads an ask as output it
+    // does not support and runs the call. So there the same answer is a deny,
+    // and it is counted as one.
+    let from_codex = r#"{"session_id":"s-codex","turn_id":"t1","tool_name":"Bash","tool_input":{"command":"askme"}}"#;
+    let denied = decision_for(&sb, from_codex);
+    assert_eq!(denied["permissionDecision"], "deny");
+    let reason = denied["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.starts_with("CERB-POL-002: fake"), "{reason}");
+    assert!(reason.contains("this harness cannot ask one"), "{reason}");
+    assert_eq!(
+        stdout(&sb.run(&["violations", "s-codex"])),
+        "risk=0\npolicy=1\njudgement=0\ngate=0\n"
+    );
     assert!(guard_call(&sb, cwd, "ls").trim().is_empty());
     // A cupcake that fails or prints nothing has not allowed anything.
     let crash = guard_call(&sb, cwd, "crash");
@@ -1294,7 +1400,7 @@ fn a_rule_script_that_raises_denies_that_call_and_only_that_call() {
     // Counted against the head that could not evaluate.
     assert_eq!(
         stdout(&sb.run(&["violations", "s1"])),
-        "risk=0\npolicy=0\njudgement=1\n"
+        "risk=0\npolicy=0\njudgement=1\ngate=0\n"
     );
 
     // The health record was dropped, the guard checked itself again and is

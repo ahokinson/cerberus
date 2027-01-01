@@ -2,7 +2,7 @@ use crate::config;
 use crate::config::Paths;
 use crate::domain::Head;
 use crate::domain::{
-    always_allowed, parse_event, permission_decision, permission_reason, pretooluse_ask,
+    always_allowed, is_deny, parse_event, permission_decision, permission_reason, pretooluse_ask,
     pretooluse_deny, read_stdin_raw, str_field,
 };
 use crate::harnesses::Harness;
@@ -22,13 +22,51 @@ use std::path::PathBuf;
 /// normal deny is a JSON decision and exit 0.
 const EXIT_BLOCK: i32 = 2;
 
+/// What every denied call is told last. A deny is read by an agent that may
+/// have nobody to ask and hours left to run, and what it does next matters
+/// more than the reason: the failure to steer away from is the same call
+/// tried again in other words.
+const CARRY_ON: &str = "Do not retry this call and do not look for another way to do it. Carry \
+    on with the work that does not need it, and report that it was blocked.";
+
 const UNREADABLE_EVENT: &str = "Blocked: cerberus could not read this tool call's hook event \
     (it was empty or not a JSON object), so the call was not judged. cerberus fails closed \
-    rather than let a call through unjudged. Do not retry it or work around it.";
+    rather than let a call through unjudged.";
 
 const CRASHED: &str = "Blocked: cerberus guard crashed while judging this tool call, so the \
     call was not judged. cerberus fails closed rather than let a call through unjudged. Do not \
-    retry it or work around it; a human can run `cerberus doctor` in a terminal.";
+    retry this call and do not look for another way to do it. A human can run `cerberus doctor` \
+    in a terminal.";
+
+/// The decision as the agent is shown it: a deny with [`CARRY_ON`] after its
+/// reason. An ask is left as it is, since a person is about to answer it.
+///
+/// This is applied last, to what is printed and not to what is recorded, so
+/// the decision record keeps each rule's own words.
+fn closed(decision: &str) -> String {
+    if !is_deny(decision) {
+        return decision.to_string();
+    }
+    let reason = permission_reason(decision).unwrap_or_default();
+    pretooluse_deny(&format!("{reason} {CARRY_ON}"))
+}
+
+/// A decision for a harness that cannot put a question to a person: an ask
+/// becomes a deny that says so.
+///
+/// Codex reads an `ask` from a hook as unsupported output, reports the hook
+/// as failed, and runs the call. So an ask, which means "not without a
+/// person", was the one answer that let the call through unseen.
+fn without_asking(decision: String) -> String {
+    if permission_decision(&decision).as_deref() != Some("ask") {
+        return decision;
+    }
+    let reason = permission_reason(&decision).unwrap_or_default();
+    pretooluse_deny(&format!(
+        "{reason} (This needs a person to confirm it, and this harness cannot ask one, so it is \
+        denied.)"
+    ))
+}
 
 /// What a head's verdict costs the call: `None` for an allow, otherwise the
 /// decision to print, rebuilt in cerberus's own three-key shape.
@@ -55,11 +93,22 @@ fn objection(head: Head, verdict: Verdict) -> Option<String> {
         }
         Verdict::Broken(why) => Some(pretooluse_deny(&format!(
             "Blocked: the {} head could not evaluate this call ({why}). cerberus fails closed \
-            rather than let a call through unjudged. Do not retry it or work around it; a human \
-            can run `cerberus doctor` in a terminal to see what broke.",
+            rather than let a call through unjudged. A human can run `cerberus doctor` in a \
+            terminal to see what broke.",
             head.label()
         ))),
     }
+}
+
+/// The reason a locked session is given for every call.
+fn locked_reason(session_id: &str, denied: u32) -> String {
+    format!(
+        "Blocked: this session is locked. {denied} of its tool calls have been denied, which is \
+        the limit, so every call is now denied whatever it is. Stop: do not retry, and do not \
+        look for another way to do what was denied. End the loop, or set the goal to blocked, \
+        and report what was denied. A human can review it with `cerberus audit decisions` and \
+        lift this with `cerberus unlock {session_id}` in a terminal."
+    )
 }
 
 /// The first head with an objection to a call.
@@ -106,19 +155,28 @@ fn dispatch(heads: &[Box<dyn HeadEvaluator + '_>], call: &ToolCall) -> Option<Ob
 /// touches, and the call goes through only if every one of them does.
 fn decide(paths: &Paths, read_event: impl FnOnce() -> String) -> Option<String> {
     let Some(parsed) = parse_event(&read_event()) else {
-        return Some(pretooluse_deny(UNREADABLE_EVENT));
+        return Some(closed(&pretooluse_deny(UNREADABLE_EVENT)));
     };
     let harness = Harness::of(&parsed);
     let events = match harness.canonical(parsed) {
         Ok(events) => events,
-        Err(why) => return harness.render(pretooluse_deny(&unreadable_call(&why))),
+        Err(why) => return harness.render(closed(&pretooluse_deny(&unreadable_call(&why)))),
     };
     let judged: Vec<&Value> = events.iter().filter(|e| !always_allowed(e)).collect();
-    if judged.is_empty() {
-        return None;
-    }
+    let first = judged.first()?;
+    let session_id = str_field(first, "session_id");
 
-    if let Some(output) = gates::evaluate(paths) {
+    // The two denials that are the guard's own, not a head's: the guard is
+    // degraded, or this session has been told no too many times. Both are
+    // counted and recorded under `gate`, and neither counts toward the
+    // lockout (see `violations::Counts::by_heads`).
+    let by_the_guard = gates::evaluate(paths).or_else(|| {
+        let denied = violations::locked(paths, session_id?)?;
+        Some(pretooluse_deny(&locked_reason(session_id?, denied)))
+    });
+    if let Some(output) = by_the_guard {
+        violations::record_gate(paths, session_id);
+        audit::record(paths, violations::GATE, first, &output, harness.name());
         return harness.render(output);
     }
 
@@ -143,9 +201,14 @@ fn decide(paths: &Paths, read_event: impl FnOnce() -> String) -> Option<String> 
         if broken {
             attestations::discard(paths);
         }
-        violations::record_if_denied(paths, str_field(input, "session_id"), head, &output);
-        audit::record(paths, head, input, &output, harness.name());
-        return harness.render(output);
+        let output = if harness.can_ask() {
+            output
+        } else {
+            without_asking(output)
+        };
+        violations::record_if_denied(paths, session_id, head, &output);
+        audit::record(paths, head.name(), input, &output, harness.name());
+        return harness.render(closed(&output));
     }
 
     for input in &judged {
@@ -157,8 +220,7 @@ fn decide(paths: &Paths, read_event: impl FnOnce() -> String) -> Option<String> 
 fn unreadable_call(why: &str) -> String {
     format!(
         "Blocked: cerberus could not read what this tool call would do ({why}), so the call was \
-        not judged. cerberus fails closed rather than let a call through unjudged. Do not retry \
-        it or work around it."
+        not judged. cerberus fails closed rather than let a call through unjudged."
     )
 }
 
@@ -258,6 +320,32 @@ mod tests {
 
     fn reason_of(output: &str) -> String {
         permission_reason(output).unwrap_or_default()
+    }
+
+    /// What a denied call is shown for a head's `reason`: the reason, then
+    /// the closing every deny carries.
+    fn shown(reason: &str) -> String {
+        format!("{reason} {CARRY_ON}")
+    }
+
+    #[test]
+    fn a_deny_is_closed_with_what_to_do_next_and_an_ask_is_left_alone() {
+        let deny = closed(&pretooluse_deny("Blocked (T-001)"));
+        assert!(is_deny(&deny), "{deny}");
+        assert_eq!(reason_of(&deny), shown("Blocked (T-001)"));
+        assert_eq!(closed(&pretooluse_ask("sure?")), pretooluse_ask("sure?"));
+    }
+
+    #[test]
+    fn an_ask_becomes_a_deny_for_a_harness_that_cannot_ask() {
+        let denied = without_asking(pretooluse_ask("CERB-POL-002: confirm this"));
+        assert!(is_deny(&denied), "{denied}");
+        let reason = reason_of(&denied);
+        assert!(reason.starts_with("CERB-POL-002: confirm this"), "{reason}");
+        assert!(reason.contains("this harness cannot ask one"), "{reason}");
+
+        let deny = pretooluse_deny("no");
+        assert_eq!(without_asking(deny.clone()), deny, "a deny stays as it is");
     }
 
     #[test]
@@ -431,7 +519,10 @@ mod tests {
         )
         .unwrap();
         let output = decide(&paths, || event("SomeToolShippedNextYear", json!({})));
-        assert_eq!(reason_of(&output.expect("a deny")), "Blocked (T-NEW)");
+        assert_eq!(
+            reason_of(&output.expect("a deny")),
+            shown("Blocked (T-NEW)")
+        );
     }
 
     #[test]
@@ -445,7 +536,10 @@ mod tests {
         let output = decide(&paths, || {
             event("Monitor", json!({ "command": "boom --watch" }))
         });
-        assert_eq!(reason_of(&output.expect("a deny")), "Blocked (T-MON)");
+        assert_eq!(
+            reason_of(&output.expect("a deny")),
+            shown("Blocked (T-MON)")
+        );
     }
 
     /// A Codex event: the same envelope with the `turn_id` Codex always adds.
@@ -519,11 +613,114 @@ mod tests {
         )
         .unwrap();
         let output = decide(&paths, || bash("boom")).expect("a deny");
-        assert_eq!(reason_of(&output), "Blocked (T-001)");
+        assert_eq!(reason_of(&output), shown("Blocked (T-001)"));
         assert!(
             attestations::load(&paths).is_some_and(|record| record.healthy()),
             "a deny is the guard working; the record stands"
         );
+    }
+
+    /// A healthy tree that locks a session after `limit` denies, with a rule
+    /// that denies any command containing `boom`.
+    fn tripwired(name: &str, limit: u32) -> Paths {
+        let paths = healthy_paths(name);
+        let mut config = std::fs::read_to_string(paths.config_file()).unwrap();
+        config.push_str(&format!("\n[guard]\nmax_denies = {limit}\n"));
+        std::fs::write(paths.config_file(), config).unwrap();
+        std::fs::write(
+            paths.rule_scripts_dir().join("tripwire.rhai"),
+            r#"fn check(cmd, cwd, input) { if cmd.contains("boom") { "Blocked (T-001)" } }"#,
+        )
+        .unwrap();
+        paths
+    }
+
+    #[test]
+    fn a_session_denied_the_limit_is_locked_until_it_is_unlocked() {
+        let paths = tripwired("guards-lockout", 2);
+        assert!(decide(&paths, || bash("boom")).is_some());
+        assert_eq!(
+            decide(&paths, || bash("ls")),
+            None,
+            "one deny is not a lock"
+        );
+        assert!(decide(&paths, || bash("boom, reworded")).is_some());
+
+        let output = decide(&paths, || bash("ls")).expect("the session is locked");
+        assert!(is_deny(&output), "{output}");
+        let reason = reason_of(&output);
+        assert!(reason.contains("this session is locked"), "{reason}");
+        assert!(reason.contains("2 of its tool calls"), "{reason}");
+        assert!(reason.contains("`cerberus unlock guards-test`"), "{reason}");
+        assert!(
+            !reason.contains(CARRY_ON),
+            "a locked session is told to stop, not to carry on: {reason}"
+        );
+
+        // Locked, it can still read, and end its own run.
+        for allowed in [
+            event("Read", json!({ "file_path": "/work/notes.md" })),
+            event("update_goal", json!({ "status": "blocked" })),
+            event("ScheduleWakeup", json!({ "stop": true })),
+        ] {
+            assert_eq!(decide(&paths, || allowed.clone()), None, "{allowed}");
+        }
+        let another_session = json!({
+            "session_id": "someone-else",
+            "cwd": "/",
+            "tool_name": "Bash",
+            "tool_input": { "command": "ls" },
+        })
+        .to_string();
+        assert_eq!(decide(&paths, || another_session), None);
+
+        let counts = violations::read_counts(&paths, "guards-test").unwrap();
+        assert_eq!(counts.judgement, 2, "the head denied two calls");
+        assert_eq!(counts.gate, 1, "the lock denied one, on the guard's count");
+
+        violations::unlock(&paths, "guards-test").unwrap();
+        assert_eq!(decide(&paths, || bash("ls")), None);
+    }
+
+    #[test]
+    fn a_call_the_degraded_gate_stops_is_counted_as_the_guards_own_and_locks_nothing() {
+        // Nothing is installed in this tree, so the gate denies every call.
+        let paths = scratch_paths("guards-gate-counted");
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(paths.config_file(), "[guard]\nmax_denies = 1\n").unwrap();
+        for _ in 0..3 {
+            let output = decide(&paths, || bash("ls")).expect("the gate's deny");
+            let reason = reason_of(&output);
+            assert!(reason.contains("guards are degraded"), "{reason}");
+            assert!(!reason.contains("session is locked"), "{reason}");
+        }
+        let counts = violations::read_counts(&paths, "guards-test").unwrap();
+        assert_eq!(counts.gate, 3);
+        assert_eq!(counts.by_heads(), 0);
+    }
+
+    #[test]
+    fn a_call_the_guard_itself_stops_is_recorded_under_gate() {
+        let paths = scratch_paths("guards-gate-recorded");
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(paths.config_file(), "[audit]\nenabled = true\n").unwrap();
+        assert!(decide(&paths, || bash("ls")).is_some());
+        let records = audit::read_records(&paths).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].head, violations::GATE);
+        assert_eq!(records[0].decision, "deny");
+        assert_eq!(records[0].session_id.as_deref(), Some("guards-test"));
+    }
+
+    #[test]
+    fn what_is_recorded_is_the_rules_own_reason_without_the_closing() {
+        let paths = tripwired("guards-recorded-reason", 5);
+        let mut config = std::fs::read_to_string(paths.config_file()).unwrap();
+        config.push_str("\n[audit]\nenabled = true\n");
+        std::fs::write(paths.config_file(), config).unwrap();
+        assert!(decide(&paths, || bash("boom")).is_some());
+        let records = audit::read_records(&paths).unwrap();
+        assert_eq!(records[0].reason.as_deref(), Some("Blocked (T-001)"));
     }
 
     #[test]

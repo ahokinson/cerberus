@@ -1,7 +1,6 @@
 use super::stores::{self, AllowCount};
 use crate::config;
 use crate::config::Paths;
-use crate::domain::Head;
 use crate::domain::{permission_decision, permission_reason, shell_command, str_field, tool_name};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -93,7 +92,10 @@ pub fn now_secs() -> u64 {
 /// Cursor and Codex apart from the rest; Claude Code, Hermes and opencode
 /// send the same shape with no field of their own, so all three are
 /// recorded as `claude`.
-pub fn record(paths: &Paths, head: Head, input: &Value, output: &str, harness: &str) {
+///
+/// `head` is the head's name, or `violations::GATE` for a call the guard
+/// itself stopped.
+pub fn record(paths: &Paths, head: &str, input: &Value, output: &str, harness: &str) {
     if !config::audit_enabled(paths) {
         return;
     }
@@ -101,7 +103,7 @@ pub fn record(paths: &Paths, head: Head, input: &Value, output: &str, harness: &
     let record = AuditRecord {
         ts: now_secs(),
         session_id: str_field(input, "session_id").map(String::from),
-        head: head.name().to_string(),
+        head: head.to_string(),
         tool_name: tool_name(input).map(String::from),
         decision: permission_decision(output).unwrap_or_default(),
         rule: reason.as_deref().and_then(rule_id),
@@ -496,6 +498,7 @@ pub fn write_export(text: &str, out: Option<&Path>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::Head;
     use serde_json::json;
 
     fn scratch_paths(name: &str) -> Paths {
@@ -539,7 +542,7 @@ mod tests {
         let paths = scratch_paths("disabled");
         let input = json!({"session_id": "s1", "tool_name": "Bash"});
         let output = r#"{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"nope"}}"#;
-        record(&paths, Head::Risk, &input, output, "claude");
+        record(&paths, Head::Risk.name(), &input, output, "claude");
         assert!(read_records(&paths).unwrap().is_empty());
         assert!(!paths.database_file().exists());
     }
@@ -556,7 +559,7 @@ mod tests {
             "tool_input": {"command": "rm -rf /"},
         });
         let output = r#"{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"Blocked (SANDBOX-001): danger"}}"#;
-        record(&paths, Head::Risk, &input, output, "claude");
+        record(&paths, Head::Risk.name(), &input, output, "claude");
 
         let records = read_records(&paths).unwrap();
         assert_eq!(records.len(), 1);
@@ -670,7 +673,7 @@ mod tests {
         let paths = enabled_paths("deny-rule");
         let input = json!({"tool_name": "Bash", "tool_input": {"command": "rm -rf build"}});
         let output = r#"{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"Blocked (SANDBOX-001): danger"}}"#;
-        record(&paths, Head::Judgement, &input, output, "claude");
+        record(&paths, Head::Judgement.name(), &input, output, "claude");
         let r = &read_records(&paths).unwrap()[0];
         assert_eq!(r.rule.as_deref(), Some("SANDBOX-001"));
         assert_eq!(r.tool_input["command"], "rm -rf build");

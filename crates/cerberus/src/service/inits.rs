@@ -113,6 +113,13 @@ judgement = { disabled = false } # contextual bad decisions: Rhai situational ch
 [audit]
 enabled = false
 
+# A session is locked once the heads have denied this many of its tool calls:
+# every call in it is then denied until a human runs `cerberus unlock
+# <session>` in a terminal. It stops an agent that nobody is watching from
+# rewording a denied call all night. 0 switches the lockout off.
+[guard]
+max_denies = 20
+
 # Layered policy sources: named, independently syncable rule/policy bundles
 # (e.g. a team repo) that stack on top of the rules above. Managed via
 # `cerberus source add/remove/list/sync`, not hand-edited here.

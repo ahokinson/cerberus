@@ -32,10 +32,10 @@ pub fn evaluate(paths: &Paths) -> Option<String> {
     }
     let message = format!(
         "Agent tool guards are degraded, so this tool is blocked fail-closed: the guards are \
-        the only protection here and they are not currently enforcing. Cause: {}. Do not retry \
-        this call and do not try to repair the guard yourself. A human can run `cerberus doctor` \
-        in a terminal: it names each failure and its fix, and this block lifts once the checks \
-        pass.",
+        the only protection here and they are not currently enforcing. Cause: {}. Stop: do not \
+        retry, and do not try to repair or work around the guard yourself. End the loop, or set \
+        the goal to blocked, and report this. A human can run `cerberus doctor` in a terminal: \
+        it names each failure and its fix, and this block lifts once the checks pass.",
         record.problems.join(" · ")
     );
     Some(pretooluse_deny(&message))

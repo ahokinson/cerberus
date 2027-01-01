@@ -65,6 +65,12 @@ impl Harness {
         }
     }
 
+    /// Whether this harness can put an `ask` to a person. Codex cannot: it
+    /// reads `ask` as hook output it does not support and runs the call.
+    pub fn can_ask(self) -> bool {
+        !matches!(self, Harness::Codex)
+    }
+
     /// Puts a decision in the shape this harness reads. `None` means there
     /// is nothing to print.
     pub fn render(self, decision: String) -> Option<String> {
@@ -230,6 +236,13 @@ mod tests {
         assert_eq!(Harness::Claude.name(), "claude");
         assert_eq!(Harness::Codex.name(), "codex");
         assert_eq!(Harness::Cursor.name(), "cursor");
+    }
+
+    #[test]
+    fn only_codex_cannot_put_an_ask_to_a_person() {
+        assert!(Harness::Claude.can_ask());
+        assert!(Harness::Cursor.can_ask());
+        assert!(!Harness::Codex.can_ask());
     }
 
     #[test]

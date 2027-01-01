@@ -17,9 +17,9 @@ use std::io::IsTerminal;
 /// decisions, where a call is only bad because of state nothing in the
 /// payload reveals).
 ///
-/// guard is the one command wired into PreToolUse, on the tools that change
-/// something or reach the network: Bash, Write, Edit, NotebookEdit,
-/// WebFetch, and MCP tools. It runs the fail-closed gate first, then
+/// guard is the one command wired into PreToolUse, on every tool. A call
+/// that only reads, or that ends the agent's own run, goes straight
+/// through. Every other call meets the fail-closed gate first, then
 /// whichever heads are enabled in
 /// ${XDG_CONFIG_HOME:-~/.config}/cerberus/config.toml, stopping at the
 /// first one that responds. gate and health can also be run directly for
@@ -83,10 +83,24 @@ enum Command {
     /// Print a session's deny counts per head
     ///
     /// One `head=count` line each for risk, policy and judgement, zero for
-    /// a head that never denied. Counts are kept whether or not auditing is
-    /// enabled. For a statusline or script to read.
+    /// a head that never denied, then `gate=count` for the calls the guard
+    /// itself stopped (while degraded, or while the session was locked).
+    /// Counts are kept whether or not auditing is enabled. For a statusline
+    /// or script to read.
     Violations {
         /// The session id from the hook event
+        session: String,
+    },
+    /// Lift a session's lockout
+    ///
+    /// A session is locked once the heads have denied as many of its calls
+    /// as `[guard] max_denies` in config.toml allows (20 when it doesn't
+    /// say). Every call in it is then denied. This forgets that session's
+    /// deny counts, which lifts the lock. It needs a terminal: the agent
+    /// must not be the one to lift it. Look at what was denied first, with
+    /// `cerberus audit decisions`.
+    Unlock {
+        /// The session id, as the lockout message gives it
         session: String,
     },
     /// Manage layered policy sources (a team repo, cerberus-examples, ...)
@@ -137,6 +151,35 @@ fn at_a_terminal() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
+/// `cerberus unlock`: forgets a session's deny counts, lifting its lockout.
+///
+/// The lockout exists because an agent kept being told no. If the agent
+/// could lift it, it would be one more thing to try, so this refuses
+/// without a terminal.
+fn unlock(paths: &Paths, session: &str) -> i32 {
+    if !at_a_terminal() {
+        eprintln!(
+            "cerberus unlock needs a terminal: lifting a session's lockout is a human's call. \
+             Run it yourself, after looking at what was denied (`cerberus audit decisions`)."
+        );
+        return 1;
+    }
+    match violations::unlock(paths, session) {
+        Ok(0) => {
+            println!("session {session}: no denies on record, so nothing was locked");
+            0
+        }
+        Ok(forgotten) => {
+            println!("session {session}: forgot {forgotten} denied call(s); it is unlocked");
+            0
+        }
+        Err(e) => {
+            eprintln!("couldn't read the state database: {e}");
+            1
+        }
+    }
+}
+
 pub fn run() {
     let cli = Cli::parse();
     let paths = Paths::from_env();
@@ -149,14 +192,15 @@ pub fn run() {
         Command::Init => std::process::exit(inits::run(&paths)),
         Command::Violations { session } => match violations::read_counts(&paths, &session) {
             Ok(c) => println!(
-                "risk={}\npolicy={}\njudgement={}",
-                c.risk, c.policy, c.judgement
+                "risk={}\npolicy={}\njudgement={}\ngate={}",
+                c.risk, c.policy, c.judgement, c.gate
             ),
             Err(e) => {
                 eprintln!("couldn't read the state database: {e}");
                 std::process::exit(1);
             }
         },
+        Command::Unlock { session } => std::process::exit(unlock(&paths, &session)),
         Command::Source { action } => std::process::exit(sources::run(&paths, action)),
         Command::Trust => std::process::exit(trust::run(&paths)),
         Command::Audit { action } => std::process::exit(audits::run(&paths, action)),
