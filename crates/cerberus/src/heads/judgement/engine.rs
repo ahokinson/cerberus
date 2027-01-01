@@ -1,6 +1,6 @@
 use super::{environment, git, shell, tool};
 use crate::process::command_exists;
-use rhai::{AST, Array, Dynamic, Engine, Map, Scope};
+use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, ImmutableString, Map, Scope};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,14 @@ fn strings_from_array(arr: Array) -> Vec<String> {
 
 fn array_from_strings(items: Vec<String>) -> Array {
     items.into_iter().map(Dynamic::from).collect()
+}
+
+/// What a native that can fail hands back to a script: the value, or an
+/// error the script has no way to swallow.
+type Raised<T> = Result<T, Box<EvalAltResult>>;
+
+fn raise<T>(probe: Result<T, String>) -> Raised<T> {
+    probe.map_err(Into::into)
 }
 
 /// Converts a script-side value back to `serde_json`, so the `tool_*`
@@ -38,6 +46,15 @@ pub fn build_engine() -> Engine {
     // this it errors, which fails open for that script alone (see
     // `evaluate`), so a looping repo or source script costs only itself.
     engine.set_max_operations(5_000_000);
+
+    // A field the event doesn't carry reads as `()` at any depth. Rhai
+    // already does that for a key missing from a map; this extends it to a
+    // property read off the `()` that came back, so
+    // `input.tool_input.dangerouslyDisableSandbox` on an event with no
+    // `tool_input` at all is `()` and not a raised error. It matters now that
+    // a script that raises denies the call: an unusual payload must not turn
+    // every rule into a deny.
+    engine.register_indexer_get(|_: &mut (), _: ImmutableString| -> Dynamic { Dynamic::UNIT });
 
     engine.register_fn("tokenize", |cmd: &str| -> Array {
         array_from_strings(shell::tokenize(cmd))
@@ -81,49 +98,68 @@ pub fn build_engine() -> Engine {
         }
     });
 
-    engine.register_fn("git_is_inside_work_tree", |cwd: &str| -> bool {
-        git::is_inside_work_tree(Path::new(cwd))
+    // Every probe below raises when git (or kubectl, or terraform) could not
+    // be asked, rather than answering "no". A script has no way to tell a
+    // clean tree from a `git status` that never ran, so the difference has
+    // to surface as an error, which `evaluate` reports as a rule that could
+    // not evaluate.
+    engine.register_fn("git_is_inside_work_tree", |cwd: &str| -> Raised<bool> {
+        raise(git::is_inside_work_tree(Path::new(cwd)))
     });
 
-    engine.register_fn("git_tree_dirty", |cwd: &str| -> bool {
-        git::tree_is_dirty(Path::new(cwd))
-    });
-
-    engine.register_fn("git_would_discard", |cwd: &str, pathspecs: Array| -> bool {
-        git::would_discard(Path::new(cwd), &strings_from_array(pathspecs))
+    engine.register_fn("git_tree_dirty", |cwd: &str| -> Raised<bool> {
+        raise(git::tree_is_dirty(Path::new(cwd)))
     });
 
     engine.register_fn(
-        "git_is_ancestor",
-        |cwd: &str, ancestor: &str, descendant: &str| -> bool {
-            git::is_ancestor(Path::new(cwd), ancestor, descendant)
+        "git_would_discard",
+        |cwd: &str, pathspecs: Array| -> Raised<bool> {
+            raise(git::would_discard(
+                Path::new(cwd),
+                &strings_from_array(pathspecs),
+            ))
         },
     );
 
-    engine.register_fn("git_ref_exists", |cwd: &str, refname: &str| -> bool {
-        git::ref_exists(Path::new(cwd), refname)
-    });
+    engine.register_fn(
+        "git_is_ancestor",
+        |cwd: &str, ancestor: &str, descendant: &str| -> Raised<bool> {
+            raise(git::is_ancestor(Path::new(cwd), ancestor, descendant))
+        },
+    );
+
+    engine.register_fn(
+        "git_ref_exists",
+        |cwd: &str, refname: &str| -> Raised<bool> {
+            raise(git::ref_exists(Path::new(cwd), refname))
+        },
+    );
 
     engine.register_fn(
         "git_ref_exists_as_branch",
-        |cwd: &str, name: &str| -> bool { git::ref_exists_as_branch(Path::new(cwd), name) },
+        |cwd: &str, name: &str| -> Raised<bool> {
+            raise(git::ref_exists_as_branch(Path::new(cwd), name))
+        },
     );
 
     // Empty string stands in for "none" (no upstream / detached HEAD):
     // simpler and less error-prone for script authors than modeling
     // Option<T> across the Rust/Rhai boundary.
-    engine.register_fn("git_upstream_ref", |cwd: &str| -> String {
-        git::upstream_ref(Path::new(cwd)).unwrap_or_default()
+    engine.register_fn("git_upstream_ref", |cwd: &str| -> Raised<String> {
+        raise(git::upstream_ref(Path::new(cwd))).map(Option::unwrap_or_default)
     });
 
-    engine.register_fn("git_current_branch", |cwd: &str| -> String {
-        git::current_branch(Path::new(cwd)).unwrap_or_default()
+    engine.register_fn("git_current_branch", |cwd: &str| -> Raised<String> {
+        raise(git::current_branch(Path::new(cwd))).map(Option::unwrap_or_default)
     });
 
     engine.register_fn(
         "git_clean_dry_run",
-        |cwd: &str, extra_args: Array| -> String {
-            git::clean_dry_run(Path::new(cwd), &strings_from_array(extra_args))
+        |cwd: &str, extra_args: Array| -> Raised<String> {
+            raise(git::clean_dry_run(
+                Path::new(cwd),
+                &strings_from_array(extra_args),
+            ))
         },
     );
 
@@ -165,12 +201,12 @@ pub fn build_engine() -> Engine {
         map
     });
 
-    engine.register_fn("kube_context", || -> String {
-        environment::kube_context().unwrap_or_default()
+    engine.register_fn("kube_context", || -> Raised<String> {
+        raise(environment::kube_context()).map(Option::unwrap_or_default)
     });
 
-    engine.register_fn("terraform_workspace", |cwd: &str| -> String {
-        environment::terraform_workspace(Path::new(cwd)).unwrap_or_default()
+    engine.register_fn("terraform_workspace", |cwd: &str| -> Raised<String> {
+        raise(environment::terraform_workspace(Path::new(cwd))).map(Option::unwrap_or_default)
     });
 
     engine.register_fn("looks_like_production", |name: &str| -> bool {
@@ -180,14 +216,12 @@ pub fn build_engine() -> Engine {
     engine
 }
 
-/// Compiles every `*.rhai` file in `dir`, in sorted (deterministic) order.
-/// A file that fails to compile is skipped, not fatal: matches every other
-/// head's fail-open-per-check contract. A single broken rule script must
-/// never take down the whole `judgement` head.
-pub fn load_rules(engine: &Engine, dir: &Path) -> Vec<(String, AST)> {
-    let mut rules = Vec::new();
+/// The `*.rhai` files directly in `dir`, in sorted (deterministic) order.
+/// Empty for a directory that doesn't exist: a machine with no personal
+/// rules, or a source or repo that ships none, is not an error.
+pub fn rule_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
-        return rules;
+        return Vec::new();
     };
     let mut paths: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok())
@@ -195,22 +229,30 @@ pub fn load_rules(engine: &Engine, dir: &Path) -> Vec<(String, AST)> {
         .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("rhai"))
         .collect();
     paths.sort();
+    paths
+}
 
-    for path in paths {
-        let Ok(src) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(ast) = engine.compile(&src) else {
-            continue;
-        };
-        let name = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("rule")
-            .to_string();
-        rules.push((name, ast));
+/// Compiles every `*.rhai` file in `dir`, in sorted order. `Err` names the
+/// first file that can't be read or doesn't compile.
+///
+/// A script that doesn't compile used to be skipped. That made a typo in a
+/// rule, or a rule an agent had mangled, the same as the rule not existing,
+/// with nothing anywhere to say so.
+pub fn load_rules(engine: &Engine, dir: &Path) -> Result<Vec<(String, AST)>, String> {
+    let mut rules = Vec::new();
+    for path in rule_files(dir) {
+        let file = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let src = fs::read_to_string(&path)
+            .map_err(|e| format!("rule script {file} could not be read ({e})"))?;
+        let ast = engine
+            .compile(&src)
+            .map_err(|e| format!("rule script {file} does not compile ({e})"))?;
+        rules.push((file, ast));
     }
-    rules
+    Ok(rules)
 }
 
 /// Loads every rule script in `dir` and runs each one's `check(cmd, cwd,
@@ -220,34 +262,43 @@ pub fn load_rules(engine: &Engine, dir: &Path) -> Vec<(String, AST)> {
 /// `input.tool_input.dangerouslyDisableSandbox`) without a new Rust
 /// accessor per field. A script that returns a string denies; anything
 /// else (including `()`, the implicit return of a function with no
-/// `return`) allows. A runtime error (missing `check` function, type
-/// mismatch, etc.) also just allows, per rule, same as [`load_rules`]'s
-/// handling of a script that won't even compile.
-pub fn evaluate(dir: &Path, cmd: &str, cwd: &Path, input: &Value) -> Option<String> {
+/// `return`) allows.
+///
+/// `Err` means a script could not be evaluated, and names it: it doesn't
+/// compile, has no `check` function, raised (a type mismatch, a probe that
+/// got no answer from git), or ran past its operation budget. None of those
+/// is an allow. The caller decides what a rule that can't run costs; this
+/// only refuses to report it as a rule that had no objection.
+pub fn evaluate(
+    dir: &Path,
+    cmd: &str,
+    cwd: &Path,
+    input: &Value,
+) -> Result<Option<String>, String> {
     let engine = build_engine();
-    let rules = load_rules(&engine, dir);
+    let rules = load_rules(&engine, dir)?;
     if rules.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let input_dynamic: Dynamic = rhai::serde::to_dynamic(input).unwrap_or(Dynamic::UNIT);
     let cwd_str = cwd.to_string_lossy().to_string();
 
-    for (_name, ast) in &rules {
+    for (file, ast) in &rules {
         let mut scope = Scope::new();
-        let result = engine.call_fn::<Dynamic>(
-            &mut scope,
-            ast,
-            "check",
-            (cmd.to_string(), cwd_str.clone(), input_dynamic.clone()),
-        );
-        if let Ok(value) = result
-            && let Ok(reason) = value.into_string()
-        {
-            return Some(reason);
+        let value = engine
+            .call_fn::<Dynamic>(
+                &mut scope,
+                ast,
+                "check",
+                (cmd.to_string(), cwd_str.clone(), input_dynamic.clone()),
+            )
+            .map_err(|e| format!("rule script {file} could not be evaluated ({e})"))?;
+        if let Ok(reason) = value.into_string() {
+            return Ok(Some(reason));
         }
     }
-    None
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -270,6 +321,15 @@ mod tests {
 
     fn shipped_rules_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rules")
+    }
+
+    /// The deny reason, or `None` for an allow. Nearly every test here is
+    /// about what a rule decides, so a rule that could not be evaluated at
+    /// all is a test failure; the few tests about exactly that call
+    /// `super::evaluate` and look at the error.
+    fn evaluate(dir: &Path, cmd: &str, cwd: &Path, input: &Value) -> Option<String> {
+        super::evaluate(dir, cmd, cwd, input)
+            .unwrap_or_else(|why| panic!("a rule could not be evaluated: {why}"))
     }
 
     #[test]
@@ -743,35 +803,48 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    #[test]
-    fn evaluate_fails_open_on_a_script_runtime_error() {
-        let dir = tempdir("broken");
-        write_rule(&dir, "broken.rhai", "fn check(cmd, cwd, input) { 1/0 }");
+    /// What `super::evaluate` reports for a directory holding one script that
+    /// cannot be evaluated.
+    fn failure_of(name: &str, filename: &str, src: &str) -> String {
+        let dir = tempdir(name);
+        write_rule(&dir, filename, src);
         let input = serde_json::json!({});
-        assert_eq!(evaluate(&dir, "ls -la", Path::new("/tmp"), &input), None);
+        let result = super::evaluate(&dir, "ls -la", Path::new("/tmp"), &input);
         fs::remove_dir_all(&dir).ok();
+        result.expect_err("a script that cannot be evaluated must not read as an allow")
     }
 
     #[test]
-    fn a_script_that_never_finishes_is_cut_off_and_fails_open() {
-        let dir = tempdir("looping");
-        write_rule(&dir, "loop.rhai", "fn check(cmd, cwd, input) { loop { } }");
-        write_rule(
-            &dir,
-            "zdeny.rhai",
-            "fn check(cmd, cwd, input) { \"denied after the loop\" }",
+    fn a_script_that_raises_is_an_error_naming_it() {
+        let why = failure_of("raises", "broken.rhai", "fn check(cmd, cwd, input) { 1/0 }");
+        assert!(
+            why.starts_with("rule script broken.rhai could not be evaluated ("),
+            "{why}"
         );
-        let input = serde_json::json!({});
-        assert_eq!(
-            evaluate(&dir, "ls", Path::new("/tmp"), &input).as_deref(),
-            Some("denied after the loop"),
-            "the loop is cut off and the next script still runs"
-        );
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn evaluate_fails_open_on_a_script_that_does_not_compile() {
+    fn a_script_with_no_check_function_is_an_error() {
+        let why = failure_of(
+            "no-check",
+            "helper.rhai",
+            "fn not_check(cmd, cwd, input) { }",
+        );
+        assert!(why.contains("helper.rhai could not be evaluated"), "{why}");
+    }
+
+    #[test]
+    fn a_script_that_never_finishes_is_cut_off_and_is_an_error() {
+        let why = failure_of(
+            "looping",
+            "loop.rhai",
+            "fn check(cmd, cwd, input) { loop { } }",
+        );
+        assert!(why.contains("loop.rhai could not be evaluated"), "{why}");
+    }
+
+    #[test]
+    fn a_script_that_does_not_compile_is_an_error_even_beside_one_that_denies() {
         let dir = tempdir("uncompilable");
         write_rule(
             &dir,
@@ -780,15 +853,49 @@ mod tests {
         );
         write_rule(
             &dir,
-            "still-runs.rhai",
-            r#"fn check(cmd, cwd, input) { "Blocked (TEST-002): still runs" }"#,
+            "still-there.rhai",
+            r#"fn check(cmd, cwd, input) { "Blocked (TEST-002)" }"#,
         );
         let input = serde_json::json!({});
-        assert_eq!(
-            evaluate(&dir, "ls -la", Path::new("/tmp"), &input),
-            Some("Blocked (TEST-002): still runs".to_string())
+        let why = super::evaluate(&dir, "ls -la", Path::new("/tmp"), &input).unwrap_err();
+        assert!(
+            why.starts_with("rule script bad.rhai does not compile ("),
+            "{why}"
         );
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_rule_file_that_cannot_be_read_is_an_error() {
+        // A directory with the extension stands in for a file the process
+        // is not allowed to read.
+        let dir = tempdir("unreadable");
+        fs::create_dir_all(dir.join("locked.rhai")).unwrap();
+        let input = serde_json::json!({});
+        let why = super::evaluate(&dir, "ls", Path::new("/tmp"), &input).unwrap_err();
+        assert!(
+            why.starts_with("rule script locked.rhai could not be read ("),
+            "{why}"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_probe_that_gets_no_answer_raises_in_the_script() {
+        // `git_tree_dirty` outside any repository: git stops fatally. The
+        // script must not see `false` and carry on as if the tree were clean.
+        let dir = tempdir("probe-raises");
+        write_rule(
+            &dir,
+            "probe.rhai",
+            r#"fn check(cmd, cwd, input) { if git_tree_dirty(cwd) { "dirty" } }"#,
+        );
+        let elsewhere = tempdir("probe-raises-cwd");
+        let input = serde_json::json!({});
+        let why = super::evaluate(&dir, "ls", &elsewhere, &input).unwrap_err();
+        assert!(why.contains("`git status` exited with code 128"), "{why}");
+        fs::remove_dir_all(&dir).ok();
+        fs::remove_dir_all(&elsewhere).ok();
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Narrow entry points compiled only for coverage-guided fuzzing.
 
 use crate::domain::{
-    bash_command, is_deny, parse_json, permission_decision, permission_reason, str_field, tool_name,
+    bash_command, is_deny, parse_event, permission_decision, permission_reason, str_field,
+    tool_name,
 };
 use crate::harnesses::cursor;
 use crate::heads::judgement::shell;
@@ -17,13 +18,14 @@ pub fn hook_event(bytes: &[u8]) {
     let _ = is_deny(&text);
     let _ = cursor::from_decision(&text);
 
-    let event = parse_json(&text);
-    let _ = tool_name(&event);
-    let _ = str_field(&event, "cwd");
-    let _ = str_field(&event, "session_id");
-    let _ = cursor::to_canonical(&event);
-    if let Some(command) = bash_command(&event) {
-        let _ = shell::tokenize(command);
+    if let Some(event) = parse_event(&text) {
+        let _ = tool_name(&event);
+        let _ = str_field(&event, "cwd");
+        let _ = str_field(&event, "session_id");
+        let _ = cursor::to_canonical(&event);
+        if let Some(command) = bash_command(&event) {
+            let _ = shell::tokenize(command);
+        }
     }
 
     // A raw byte string is as plausible a shell command as one nested in JSON.

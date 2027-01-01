@@ -1,14 +1,25 @@
 use serde_json::{Value, json};
 
-pub fn pretooluse_deny(reason: &str) -> String {
+/// The one shape `guard` ever prints. Nothing beyond these three keys: Codex
+/// rejects a hook output carrying a key it doesn't know, and a rejected
+/// output is a failed hook, which lets the call run.
+fn pretooluse(decision: &str, reason: &str) -> String {
     json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
+            "permissionDecision": decision,
             "permissionDecisionReason": reason,
         }
     })
     .to_string()
+}
+
+pub fn pretooluse_deny(reason: &str) -> String {
+    pretooluse("deny", reason)
+}
+
+pub fn pretooluse_ask(reason: &str) -> String {
+    pretooluse("ask", reason)
 }
 
 pub fn sessionstart_context(context: &str) -> String {
@@ -63,6 +74,23 @@ mod tests {
             out["hookSpecificOutput"]["permissionDecisionReason"],
             "nope"
         );
+    }
+
+    #[test]
+    fn pretooluse_ask_differs_from_a_deny_only_in_the_decision() {
+        let out: Value = serde_json::from_str(&pretooluse_ask("check this")).unwrap();
+        assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+        assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "ask");
+        assert_eq!(
+            out["hookSpecificOutput"]["permissionDecisionReason"],
+            "check this"
+        );
+        assert_eq!(
+            out.as_object().unwrap().len(),
+            1,
+            "no top-level key but hookSpecificOutput"
+        );
+        assert_eq!(out["hookSpecificOutput"].as_object().unwrap().len(), 3);
     }
 
     #[test]

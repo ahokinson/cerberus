@@ -14,6 +14,18 @@ const GUARD_MATCHER: &str = "Bash|Write|Edit|NotebookEdit|WebFetch|mcp__.*";
 /// needs to key on the identical command string.
 pub(crate) const GUARD_COMMAND: &str = "cerberus guard";
 const HEALTH_COMMAND: &str = "cerberus health";
+/// Seconds the harness waits on `cerberus guard` before it gives up. Both
+/// Claude Code and Codex default to 600, which is ten minutes of an agent
+/// sitting on one tool call. `guard`'s own subprocess deadlines
+/// (`process::HEAD_DEADLINE`, `process::PROBE_DEADLINE`) add up to well under
+/// this, so the harness's timeout is only ever the backstop.
+const GUARD_TIMEOUT_SECS: u64 = 60;
+/// The hook-handler key, and its value, that makes a failed hook block the
+/// tool call. Claude Code and Codex share both. Without it either harness
+/// treats a guard that crashed, hung, or could not start as a hook that had
+/// nothing to say, and runs the call.
+const ON_FAILURE: &str = "onFailure";
+const ON_FAILURE_BLOCK: &str = "block";
 
 /// What [`merge`] actually changed, so `init` can report it to the user.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -24,6 +36,25 @@ pub struct MergeReport {
 
 fn command_hook(command: &str) -> Value {
     json!({ "type": "command", "command": command })
+}
+
+/// The guard's own hook handler: the command, a short timeout, and (when the
+/// harness is new enough to know the key) the instruction to block the call
+/// if the hook fails.
+///
+/// `block_on_failure` is the caller's to decide because an older harness
+/// does not know `onFailure`, and Codex refuses a hooks file carrying a key
+/// it doesn't know, which would leave no hooks at all.
+fn guard_hook(block_on_failure: bool) -> Value {
+    let mut hook = json!({
+        "type": "command",
+        "command": GUARD_COMMAND,
+        "timeout": GUARD_TIMEOUT_SECS,
+    });
+    if block_on_failure {
+        hook[ON_FAILURE] = json!(ON_FAILURE_BLOCK);
+    }
+    hook
 }
 
 /// Coerces `parent[key]` to an array and hands it back, replacing whatever
@@ -86,7 +117,7 @@ fn remove_command(entries: &mut Vec<Value>, command: &str) {
 /// And it can't clobber a third party: an unrelated `.*` entry, or a
 /// SessionStart entry cerberus happens to share, keeps everything except
 /// cerberus's own hook.
-pub fn merge(settings: Value) -> (Value, MergeReport) {
+pub fn merge(settings: Value, block_on_failure: bool) -> (Value, MergeReport) {
     let mut settings = if settings.is_object() {
         settings
     } else {
@@ -106,7 +137,7 @@ pub fn merge(settings: Value) -> (Value, MergeReport) {
     remove_command(pretooluse, GUARD_COMMAND);
     pretooluse.insert(
         0,
-        json!({ "matcher": GUARD_MATCHER, "hooks": [command_hook(GUARD_COMMAND)] }),
+        json!({ "matcher": GUARD_MATCHER, "hooks": [guard_hook(block_on_failure)] }),
     );
     let pretooluse_changed = *pretooluse != before_pretooluse;
 
@@ -167,14 +198,60 @@ pub fn install_into<R>(
 
 /// Installs cerberus's hooks using [`merge`], Claude Code's and Codex
 /// CLI's shared nested-array shape. See [`install_into`] for the shared
-/// file-handling contract.
-pub fn install_hooks(settings_path: &Path) -> io::Result<MergeReport> {
-    install_into(settings_path, merge)
+/// file-handling contract, and [`guard_hook`] for `block_on_failure`.
+pub fn install_hooks(settings_path: &Path, block_on_failure: bool) -> io::Result<MergeReport> {
+    install_into(settings_path, |settings| merge(settings, block_on_failure))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`super::merge`] for a harness new enough to block on a failed hook,
+    /// which is what nearly every test here is about.
+    fn merge(settings: Value) -> (Value, MergeReport) {
+        super::merge(settings, true)
+    }
+
+    #[test]
+    fn the_guard_hook_blocks_on_failure_and_has_a_short_timeout() {
+        let (merged, _) = merge(json!({}));
+        let hook = &merged["hooks"]["PreToolUse"][0]["hooks"][0];
+        assert_eq!(hook["type"], "command");
+        assert_eq!(hook["command"], "cerberus guard");
+        assert_eq!(hook["timeout"], GUARD_TIMEOUT_SECS);
+        assert_eq!(hook["onFailure"], "block");
+        // The health hook has no call to block, so it stays a bare command.
+        let health = &merged["hooks"]["SessionStart"][0]["hooks"][0];
+        assert_eq!(
+            *health,
+            json!({ "type": "command", "command": "cerberus health" })
+        );
+    }
+
+    #[test]
+    fn an_older_harness_gets_the_hook_without_the_key_it_does_not_know() {
+        let (merged, _) = super::merge(json!({}), false);
+        let hook = &merged["hooks"]["PreToolUse"][0]["hooks"][0];
+        assert_eq!(hook["command"], "cerberus guard");
+        assert_eq!(hook["timeout"], GUARD_TIMEOUT_SECS);
+        assert!(hook.get("onFailure").is_none(), "{hook}");
+    }
+
+    #[test]
+    fn a_bare_entry_from_an_earlier_version_is_upgraded_in_place() {
+        let (merged, report) = merge(already_installed_the_old_way());
+        assert!(report.pretooluse_changed);
+        let guards: Vec<&Value> = merged["hooks"]["PreToolUse"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|entry| entry["hooks"].as_array().unwrap())
+            .filter(|hook| hook["command"] == "cerberus guard")
+            .collect();
+        assert_eq!(guards.len(), 1, "exactly one guard hook: {guards:?}");
+        assert_eq!(guards[0]["onFailure"], "block");
+    }
 
     fn realistic_settings() -> Value {
         json!({
@@ -393,7 +470,7 @@ mod tests {
         let hooks_path = dir.join("hooks.json");
         fs::write(&hooks_path, r#"{"description": "pre-existing"}"#).unwrap();
 
-        install_hooks(&hooks_path).unwrap();
+        install_hooks(&hooks_path, true).unwrap();
 
         let backup = dir.join("hooks.json.bak-pre-cerberus-init");
         assert!(

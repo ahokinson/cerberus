@@ -4,7 +4,7 @@ pub mod risk;
 
 use crate::config::Paths;
 use crate::domain::Head;
-use crate::ports::{HeadEvaluator, ToolCall};
+use crate::ports::{HeadEvaluator, ToolCall, Verdict};
 
 struct Risk<'a>(&'a Paths);
 struct Policy<'a>(&'a Paths);
@@ -15,7 +15,7 @@ impl HeadEvaluator for Risk<'_> {
         Head::Risk
     }
 
-    fn evaluate(&self, call: &ToolCall) -> Option<String> {
+    fn evaluate(&self, call: &ToolCall) -> Verdict {
         risk::evaluate(self.0, call.cwd, call.input)
     }
 }
@@ -25,7 +25,7 @@ impl HeadEvaluator for Policy<'_> {
         Head::Policy
     }
 
-    fn evaluate(&self, call: &ToolCall) -> Option<String> {
+    fn evaluate(&self, call: &ToolCall) -> Verdict {
         policy::evaluate(self.0, call.cwd, call.raw)
     }
 }
@@ -35,7 +35,7 @@ impl HeadEvaluator for Judgement<'_> {
         Head::Judgement
     }
 
-    fn evaluate(&self, call: &ToolCall) -> Option<String> {
+    fn evaluate(&self, call: &ToolCall) -> Verdict {
         judgement::evaluate(self.0, call.input, call.cwd)
     }
 }

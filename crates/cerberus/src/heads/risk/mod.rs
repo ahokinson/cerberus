@@ -6,12 +6,13 @@ pub use overlay::{write_repo_overlay, write_tirith_overlay};
 
 use crate::config::Paths;
 use crate::domain::{bash_command, pretooluse_deny};
-use crate::process::command_exists;
+use crate::ports::Verdict;
+use crate::process::{HEAD_DEADLINE, command_exists, run_to_exit};
 use crate::repos;
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 const DENY_REASON_FALLBACK: &str = "Blocked by tirith: dangerous command pattern (e.g. \
 pipe-to-shell, homograph URL, terminal injection, data exfiltration). Run \
@@ -37,13 +38,33 @@ struct CheckOutput {
     policy_path_used: Option<String>,
 }
 
-/// tirith's exit code is the verdict: 1 means deny, anything else (0, a
-/// missing binary spawning nothing, a crash) means allow. A broken scanner
-/// fails open rather than blocking everything. `--format json` is requested
+/// tirith's exit codes, as its own shell hook reads them: 0 is clean, 1 is a
+/// block, 2 is a warning it lets through. Anything else is tirith failing,
+/// not tirith answering.
+const EXIT_CLEAN: i32 = 0;
+const EXIT_BLOCK: i32 = 1;
+const EXIT_WARN: i32 = 2;
+
+/// What one `tirith check` said.
+struct Checked {
+    denied: bool,
+    findings: Vec<Finding>,
+    policy_path_used: Option<String>,
+}
+
+/// tirith's exit code is the verdict: see [`EXIT_BLOCK`]. `Err` means there
+/// is no verdict at all (the binary would not start, ran past its deadline,
+/// died on a signal, or exited with a code outside its table), which the
+/// caller must not read as an allow. `--format json` is requested
 /// alongside so a deny can carry tirith's actual finding text instead of
 /// telling the user to go run `tirith check` themselves; if that JSON is
 /// missing or unparsable, [`DENY_REASON_FALLBACK`] still denies with the
 /// old generic message rather than failing open or crashing.
+///
+/// tirith reads its behavior from `TIRITH_*` variables as well as from its
+/// policy (`TIRITH_FAIL_OPEN`, `TIRITH_DEFER`, and so on). Whatever the
+/// harness's environment carries is stripped here, so the only one this
+/// call honors is the `TIRITH_POLICY_ROOT` set below.
 ///
 /// `policy_root_override`, when set, is applied via `TIRITH_POLICY_ROOT` on
 /// this specific subprocess call only — never the user's own shell or
@@ -53,25 +74,32 @@ struct CheckOutput {
 /// tirith would otherwise discover on its own (a repo's `.tirith/policy.yaml`,
 /// say): the scope becomes `org` with nothing neutralized. That is the
 /// point. cerberus owns what its risk head enforces.
-fn check(cmd: &str, policy_root_override: Option<&Path>) -> (bool, Vec<Finding>, Option<String>) {
+fn check(cmd: &str, policy_root_override: Option<&Path>) -> Result<Checked, String> {
     let mut command = Command::new("tirith");
     command.args(["check", "--non-interactive", "--format", "json", "--", cmd]);
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("TIRITH_") {
+            command.env_remove(name);
+        }
+    }
     if let Some(root) = policy_root_override {
         command.env("TIRITH_POLICY_ROOT", root);
     }
-    let output = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output();
-    let Ok(output) = output else {
-        return (false, Vec::new(), None);
-    };
-    let parsed = serde_json::from_slice::<CheckOutput>(&output.stdout).unwrap_or_default();
-    let denied = output.status.code() == Some(1);
-    if !denied {
-        return (false, Vec::new(), parsed.policy_path_used);
+    let (code, stdout) = run_to_exit("tirith", command, None, HEAD_DEADLINE)?;
+    let parsed = serde_json::from_str::<CheckOutput>(&stdout).unwrap_or_default();
+    match code {
+        EXIT_CLEAN | EXIT_WARN => Ok(Checked {
+            denied: false,
+            findings: Vec::new(),
+            policy_path_used: parsed.policy_path_used,
+        }),
+        EXIT_BLOCK => Ok(Checked {
+            denied: true,
+            findings: parsed.findings,
+            policy_path_used: parsed.policy_path_used,
+        }),
+        code => Err(format!("tirith exited with an unexpected code ({code})")),
     }
-    (true, parsed.findings, parsed.policy_path_used)
 }
 
 /// Runs `check` against `root` and, if tirith's own report shows the
@@ -81,8 +109,10 @@ fn check(cmd: &str, policy_root_override: Option<&Path>) -> (bool, Vec<Finding>,
 /// symlink, and silently falls back to "fail-closed", its own built-ins
 /// only, dropping every custom rule with no error at guard time),
 /// self-heals by recomposing the overlay (see [`compose`]) and retries
-/// once. Still not applied after that just returns what `check` gave —
-/// this must never become a new way to fail closed.
+/// once. Still not applied after that just returns what `check` gave: an
+/// overlay tirith won't read is `health`'s to report, not a reason to deny
+/// this one call. A `check` that gives no verdict at all is passed up as
+/// `Err`.
 ///
 /// Recomposing rather than rewriting a fixed blob is load-bearing: the file
 /// this repairs to must be the one `init` would write, fragments and
@@ -91,7 +121,7 @@ fn check(cmd: &str, policy_root_override: Option<&Path>) -> (bool, Vec<Finding>,
 ///
 /// `repo` is the id of an approved repo that ships `risks/`, whose overlay
 /// is used in place of the machine's; `None` is the machine overlay.
-fn check_with_overlay(cmd: &str, paths: &Paths, repo: Option<&str>) -> (bool, Vec<Finding>) {
+fn check_with_overlay(cmd: &str, paths: &Paths, repo: Option<&str>) -> Result<Checked, String> {
     let (root, overlay_file) = match repo {
         Some(id) => {
             let root = paths.tirith_repo_overlay_root(id);
@@ -103,19 +133,18 @@ fn check_with_overlay(cmd: &str, paths: &Paths, repo: Option<&str>) -> (bool, Ve
             paths.tirith_overlay_policy_file(),
         ),
     };
-    let (denied, findings, policy_path_used) = check(cmd, Some(&root));
-    if policy_path_used.as_deref() == Some(overlay_file.to_string_lossy().as_ref()) {
-        return (denied, findings);
+    let first = check(cmd, Some(&root))?;
+    if first.policy_path_used.as_deref() == Some(overlay_file.to_string_lossy().as_ref()) {
+        return Ok(first);
     }
     let healed = match repo {
         Some(id) => write_repo_overlay(paths, id).is_ok(),
         None => write_tirith_overlay(paths).is_ok(),
     };
     if !healed {
-        return (denied, findings);
+        return Ok(first);
     }
-    let (denied, findings, _) = check(cmd, Some(&root));
-    (denied, findings)
+    check(cmd, Some(&root))
 }
 
 fn format_finding(finding: &Finding) -> String {
@@ -155,9 +184,9 @@ fn build_reason(findings: &[Finding]) -> String {
 }
 
 /// The `risk` part of `guard`: command-pattern scanning via the `tirith`
-/// binary. Returns the full ready-to-print `PreToolUse` deny JSON, or
-/// `None` to allow (missing binary, not a Bash call, or tirith itself
-/// allows).
+/// binary. Responds with the full ready-to-print `PreToolUse` deny JSON,
+/// allows when the call is not a Bash call or tirith itself allows, and is
+/// `Broken` when tirith is missing or gives no verdict.
 ///
 /// This head stays Bash-only by design even though `guard` now runs on
 /// every mutating tool: tirith scans shell command strings, and there is no
@@ -173,23 +202,26 @@ fn build_reason(findings: &[Finding]) -> String {
 /// what it enforces, and a repo adds to that through its approved
 /// `.cerberus/risks/` instead (see `crate::repos`), whose overlay is used
 /// here when `cwd` is inside such a repo.
-pub fn evaluate(paths: &Paths, cwd: &Path, input: &Value) -> Option<String> {
+pub fn evaluate(paths: &Paths, cwd: &Path, input: &Value) -> Verdict {
+    let Some(cmd) = bash_command(input) else {
+        return Verdict::Allow;
+    };
     if !command_exists("tirith") {
-        return None;
+        return Verdict::Broken("tirith not on PATH".to_string());
     }
-    let cmd = bash_command(input)?;
 
     // tirith reads one policy, so of the approved repos this call touches the
     // first that ships `risks/` supplies the overlay.
     let repo = repos::approved_for(paths, cwd, input)
         .into_iter()
         .find(|r| has_risks(paths, &r.id));
-    let (denied, findings) = check_with_overlay(cmd, paths, repo.as_ref().map(|r| r.id.as_str()));
-    if !denied {
-        return None;
+    match check_with_overlay(cmd, paths, repo.as_ref().map(|r| r.id.as_str())) {
+        Ok(checked) if checked.denied => {
+            Verdict::Respond(pretooluse_deny(&build_reason(&checked.findings)))
+        }
+        Ok(_) => Verdict::Allow,
+        Err(why) => Verdict::Broken(why),
     }
-
-    Some(pretooluse_deny(&build_reason(&findings)))
 }
 
 /// Checks that each rule in a composed policy can actually fire, and names
@@ -245,10 +277,12 @@ pub(crate) fn rules_that_never_fire(composed_yaml: &str, scratch_root: &Path) ->
 /// bypasses tirith's tiering and would report success for exactly the rules
 /// this is trying to catch.
 fn fires_for(rule_id: &str, command: &str, policy_root: &Path) -> bool {
-    let (_, findings, _) = check(command, Some(policy_root));
-    findings
-        .iter()
-        .any(|f| f.custom_rule_id.as_deref() == Some(rule_id))
+    check(command, Some(policy_root)).is_ok_and(|checked| {
+        checked
+            .findings
+            .iter()
+            .any(|f| f.custom_rule_id.as_deref() == Some(rule_id))
+    })
 }
 
 /// `health`'s canary for this head's shipped overlay content: forces
@@ -257,7 +291,7 @@ fn fires_for(rule_id: &str, command: &str, policy_root: &Path) -> bool {
 /// specifically to cerberus's own `policies/tirith/policy.yaml` being
 /// present, valid, and live — not just that tirith itself is installed.
 pub(crate) fn overlay_blocks(paths: &Paths, cmd: &str) -> bool {
-    check_with_overlay(cmd, paths, None).0
+    check_with_overlay(cmd, paths, None).is_ok_and(|checked| checked.denied)
 }
 
 #[cfg(test)]
@@ -362,16 +396,16 @@ mod tests {
             std::os::unix::fs::symlink(&target, &overlay_file).unwrap();
         }
 
-        let (denied, findings) = check_with_overlay("cargo uninstall cerberus", &paths, None);
+        let checked = check_with_overlay("cargo uninstall cerberus", &paths, None).unwrap();
         assert!(
-            denied,
+            checked.denied,
             "self-heal should have rewritten the overlay and retried"
         );
         assert!(
-            findings.iter().any(|f| f.title.as_deref()
+            checked.findings.iter().any(|f| f.title.as_deref()
                 == Some("Removing or uninstalling the guard's own tooling/config")),
             "expected a guard-self-tamper finding after self-heal, got: {}",
-            build_reason(&findings)
+            build_reason(&checked.findings)
         );
         assert!(
             !overlay_file.is_symlink(),
@@ -398,9 +432,9 @@ mod tests {
         let paths = scratch_paths("self-heal-missing");
         assert!(!paths.tirith_overlay_policy_file().exists());
 
-        let (denied, _) = check_with_overlay("cargo uninstall cerberus", &paths, None);
+        let checked = check_with_overlay("cargo uninstall cerberus", &paths, None).unwrap();
         assert!(
-            denied,
+            checked.denied,
             "self-heal should have written the overlay from scratch"
         );
         assert!(paths.tirith_overlay_policy_file().is_file());
@@ -429,20 +463,26 @@ mod tests {
         }
         let root = overlay_root_with_shipped_policy("rule-fires");
 
-        let (denied, findings, _) = check("rm -rf /home/x/.config/cerberus", Some(&root));
-        assert!(denied, "expected cerberus-guard-self-tamper to fire");
+        let checked = check("rm -rf /home/x/.config/cerberus", Some(&root)).unwrap();
         assert!(
-            findings.iter().any(|f| f.title.as_deref()
+            checked.denied,
+            "expected cerberus-guard-self-tamper to fire"
+        );
+        assert!(
+            checked.findings.iter().any(|f| f.title.as_deref()
                 == Some("Removing or uninstalling the guard's own tooling/config")),
             "expected a guard-self-tamper finding, got: {}",
-            build_reason(&findings)
+            build_reason(&checked.findings)
         );
 
-        let (denied, _, _) = check("cargo uninstall cerberus", Some(&root));
-        assert!(denied, "expected the uninstall branch to fire too");
+        let checked = check("cargo uninstall cerberus", Some(&root)).unwrap();
+        assert!(checked.denied, "expected the uninstall branch to fire too");
 
-        let (denied, _, _) = check("rm -rf ./build", Some(&root));
-        assert!(!denied, "expected an unrelated rm -rf to stay silent");
+        let checked = check("rm -rf ./build", Some(&root)).unwrap();
+        assert!(
+            !checked.denied,
+            "expected an unrelated rm -rf to stay silent"
+        );
 
         fs::remove_dir_all(&root).ok();
     }

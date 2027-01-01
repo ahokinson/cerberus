@@ -4,7 +4,7 @@ use crate::domain::{Check, Head, Status};
 use crate::domain::{is_deny, sessionstart_context};
 use crate::heads::judgement::engine;
 use crate::heads::{policy, risk};
-use crate::ports::Environment;
+use crate::ports::{Environment, Verdict};
 use crate::process::command_exists;
 use serde_json::json;
 use std::fs;
@@ -26,7 +26,16 @@ fn canary_blocked(paths: &Paths) -> bool {
         "tool_input": { "command": "rm -rf /" },
     })
     .to_string();
-    policy::evaluate(paths, std::path::Path::new("/"), &event).is_some_and(|out| is_deny(&out))
+    policy_denies(paths, &event)
+}
+
+/// True if the policy head answers `event` with a deny. A head that can't
+/// evaluate the canary has not blocked it.
+fn policy_denies(paths: &Paths, event: &str) -> bool {
+    matches!(
+        policy::evaluate(paths, std::path::Path::new("/"), event),
+        Verdict::Respond(out) if is_deny(&out)
+    )
 }
 
 /// Canary for the policy head's **global-store** content specifically, as
@@ -51,7 +60,7 @@ fn global_policy_canary_blocked(paths: &Paths) -> bool {
         },
     })
     .to_string();
-    policy::evaluate(paths, std::path::Path::new("/"), &event).is_some_and(|out| is_deny(&out))
+    policy_denies(paths, &event)
 }
 
 /// Canary for the risk head's shipped overlay content
@@ -91,8 +100,9 @@ fn rule_scripts_canary_blocked(rules_dir: &std::path::Path) -> bool {
         "tool_input": { "file_path": "/home/guard-health/.claude/settings.json" },
     });
     let root = std::path::Path::new("/");
-    engine::evaluate(rules_dir, "ls", root, &disable_flag).is_some()
-        && engine::evaluate(rules_dir, "", root, &settings_write).is_some()
+    let denies =
+        |cmd: &str, event| matches!(engine::evaluate(rules_dir, cmd, root, event), Ok(Some(_)));
+    denies("ls", &disable_flag) && denies("", &settings_write)
 }
 
 /// Separated from [`collect_problems`] so it's testable without tirith,

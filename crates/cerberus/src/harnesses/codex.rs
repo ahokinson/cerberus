@@ -1,4 +1,4 @@
-use super::{hooks_check, settings};
+use super::{Version, blocks_on_failure, hooks_check, settings};
 use crate::config::Paths;
 use crate::domain::Check;
 use crate::ports::HarnessInstaller;
@@ -6,71 +6,31 @@ use crate::process::command_exists;
 use std::fs;
 use std::path::Path;
 
-enum CodexFeatureOutcome {
-    Enabled,
-    AlreadyEnabled,
-    ExplicitlyDisabled,
-    Failed(String),
-}
+/// The first Codex release whose hook handlers accept `onFailure`.
+const ON_FAILURE_SINCE: Version = (0, 173, 0);
 
-/// Ensures `[features] codex_hooks = true` in `config_path` (Codex's own
-/// `config.toml`). Codex's hook engine is `Stage::UnderDevelopment`, so
-/// writing `hooks.json` alone does nothing until this flag is also set;
-/// without it, hooks are documented to be silent no-ops, the same
-/// "quietly stopped working" failure mode cerberus's own `health` exists
-/// to catch elsewhere. Merges into any existing `config.toml`, preserving
-/// every other key and feature flag, the same non-destructive spirit as
-/// `settings::merge`.
+/// The `[features]` keys that switch Codex's hooks on and off. `hooks` is
+/// the current one, stable and on by default; `codex_hooks` is the name it
+/// had while the engine was under development, still honored as an alias.
+const HOOKS_FEATURE_KEYS: [&str; 2] = ["hooks", "codex_hooks"];
+
+/// The `[features]` key that explicitly switches hooks off in Codex's own
+/// `config.toml`, if one does.
 ///
-/// Only ever sets the flag when it's absent. If a user explicitly set
-/// `codex_hooks = false` themselves, that's respected: reported as a
-/// problem instead of silently overridden, since cerberus's hooks won't
-/// fire until it's removed.
-fn ensure_codex_hooks_enabled(config_path: &Path) -> CodexFeatureOutcome {
-    let mut doc: toml::Value = fs::read_to_string(config_path)
-        .ok()
-        .and_then(|raw| toml::from_str(&raw).ok())
-        .unwrap_or_else(|| toml::Value::Table(Default::default()));
-    if !doc.is_table() {
-        doc = toml::Value::Table(Default::default());
-    }
-
-    let table = doc.as_table_mut().expect("coerced to table above");
-    let features = table
-        .entry("features")
-        .or_insert_with(|| toml::Value::Table(Default::default()));
-    if !features.is_table() {
-        *features = toml::Value::Table(Default::default());
-    }
-    let features_table = features.as_table_mut().expect("coerced to table above");
-
-    match features_table.get("codex_hooks") {
-        Some(toml::Value::Boolean(true)) => return CodexFeatureOutcome::AlreadyEnabled,
-        Some(toml::Value::Boolean(false)) => return CodexFeatureOutcome::ExplicitlyDisabled,
-        _ => {
-            features_table.insert("codex_hooks".to_string(), toml::Value::Boolean(true));
-        }
-    }
-
-    if let Some(parent) = config_path.parent()
-        && let Err(e) = fs::create_dir_all(parent)
-    {
-        return CodexFeatureOutcome::Failed(format!("couldn't create {}: {e}", parent.display()));
-    }
-    let text = match toml::to_string_pretty(&doc) {
-        Ok(text) => text,
-        Err(e) => return CodexFeatureOutcome::Failed(format!("couldn't serialize config: {e}")),
-    };
-    match fs::write(config_path, text) {
-        Ok(()) => CodexFeatureOutcome::Enabled,
-        Err(e) => {
-            CodexFeatureOutcome::Failed(format!("couldn't write {}: {e}", config_path.display()))
-        }
-    }
+/// cerberus used to write `codex_hooks = true` here, because hooks were off
+/// by default and silent no-ops without it. They are on by default now, so
+/// there is nothing to write and this only reads: an explicit `false` is the
+/// one way the file can still leave cerberus's hooks wired and dead, and it
+/// is the user's own line, reported rather than overridden.
+fn hooks_disabled_by(config_path: &Path) -> Option<&'static str> {
+    let doc: toml::Value = toml::from_str(&fs::read_to_string(config_path).ok()?).ok()?;
+    let features = doc.get("features")?;
+    HOOKS_FEATURE_KEYS
+        .into_iter()
+        .find(|key| features.get(key).and_then(toml::Value::as_bool) == Some(false))
 }
 
-/// Codex CLI: hooks in `~/.codex/hooks.json`, plus the `codex_hooks`
-/// feature flag in its `config.toml` that makes them fire at all.
+/// Codex CLI: hooks in `~/.codex/hooks.json`.
 pub struct Codex;
 
 impl HarnessInstaller for Codex {
@@ -83,8 +43,9 @@ impl HarnessInstaller for Codex {
     }
 
     fn install(&self, paths: &Paths) -> Vec<String> {
-        let mut problems = Vec::new();
-        match settings::install_hooks(&paths.codex_hooks_json()) {
+        let (block_on_failure, too_old) = blocks_on_failure("Codex", "codex", ON_FAILURE_SINCE);
+        let mut problems: Vec<String> = too_old.into_iter().collect();
+        match settings::install_hooks(&paths.codex_hooks_json(), block_on_failure) {
             Ok(report) => {
                 if report.pretooluse_changed {
                     println!("codex hooks.json: `cerberus guard` now runs first on PreToolUse");
@@ -96,30 +57,30 @@ impl HarnessInstaller for Codex {
                 } else {
                     println!("codex hooks.json: SessionStart entry already up to date");
                 }
+                // Codex runs a user-level hook only once a person has trusted
+                // that exact definition, and any change to it voids the trust.
+                if report.pretooluse_changed || report.sessionstart_changed {
+                    problems.push(format!(
+                        "Codex skips a hook until you trust its exact definition, and cerberus \
+                        just wrote or changed its hooks in {}. Start `codex`, review the hooks it \
+                        lists, and trust them. Until you do, Codex runs unguarded, and `codex \
+                        exec` skips untrusted hooks without saying so",
+                        paths.codex_hooks_json().display()
+                    ));
+                }
             }
             Err(e) => problems.push(format!(
                 "couldn't update {}: {e}",
                 paths.codex_hooks_json().display()
             )),
         }
-        match ensure_codex_hooks_enabled(&paths.codex_config_toml()) {
-            CodexFeatureOutcome::Enabled => println!(
-                "codex config.toml: enabled `[features] codex_hooks` (hooks are a silent \
-                no-op without it)"
-            ),
-            CodexFeatureOutcome::AlreadyEnabled => {
-                println!("codex config.toml: `[features] codex_hooks` already enabled")
-            }
-            CodexFeatureOutcome::ExplicitlyDisabled => problems.push(format!(
-                "{} has `[features] codex_hooks = false` set explicitly. cerberus's Codex \
-                hooks are installed but will not fire until that line is removed (left alone \
-                since you set it, not cerberus)",
+        if let Some(key) = hooks_disabled_by(&paths.codex_config_toml()) {
+            problems.push(format!(
+                "{} has `[features] {key} = false` set explicitly. cerberus's Codex hooks are \
+                installed but will not fire until that line is removed (left alone since you set \
+                it, not cerberus)",
                 paths.codex_config_toml().display()
-            )),
-            CodexFeatureOutcome::Failed(e) => problems.push(format!(
-                "couldn't enable codex_hooks in {}: {e}",
-                paths.codex_config_toml().display()
-            )),
+            ));
         }
         problems
     }
@@ -138,60 +99,58 @@ impl HarnessInstaller for Codex {
 mod tests {
     use super::*;
 
-    fn tempdir(name: &str) -> std::path::PathBuf {
+    fn config_with(name: &str, contents: Option<&str>) -> std::path::PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("cerberus-init-test-{}-{name}", std::process::id()));
+            std::env::temp_dir().join(format!("cerberus-codex-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        dir
-    }
-
-    #[test]
-    fn ensure_codex_hooks_enabled_creates_config_when_missing() {
-        let dir = tempdir("codex-hooks-missing");
-        let config_path = dir.join("config.toml");
-        let outcome = ensure_codex_hooks_enabled(&config_path);
-        assert!(matches!(outcome, CodexFeatureOutcome::Enabled));
-        let written = fs::read_to_string(&config_path).unwrap();
-        let parsed: toml::Value = toml::from_str(&written).unwrap();
-        assert_eq!(parsed["features"]["codex_hooks"].as_bool(), Some(true));
-        fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn ensure_codex_hooks_enabled_preserves_other_content_and_is_idempotent() {
-        let dir = tempdir("codex-hooks-preserve");
         fs::create_dir_all(&dir).unwrap();
-        let config_path = dir.join("config.toml");
-        fs::write(
-            &config_path,
-            "model = \"gpt-5\"\n\n[features]\nother_feature = true\n",
-        )
-        .unwrap();
+        let path = dir.join("config.toml");
+        if let Some(contents) = contents {
+            fs::write(&path, contents).unwrap();
+        }
+        path
+    }
 
-        let outcome = ensure_codex_hooks_enabled(&config_path);
-        assert!(matches!(outcome, CodexFeatureOutcome::Enabled));
-        let parsed: toml::Value =
-            toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
-        assert_eq!(parsed["model"].as_str(), Some("gpt-5"));
-        assert_eq!(parsed["features"]["other_feature"].as_bool(), Some(true));
-        assert_eq!(parsed["features"]["codex_hooks"].as_bool(), Some(true));
-
-        let second = ensure_codex_hooks_enabled(&config_path);
-        assert!(matches!(second, CodexFeatureOutcome::AlreadyEnabled));
-        fs::remove_dir_all(&dir).ok();
+    fn cleanup(path: &Path) {
+        fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
-    fn ensure_codex_hooks_enabled_respects_an_explicit_false() {
-        let dir = tempdir("codex-hooks-explicit-false");
-        fs::create_dir_all(&dir).unwrap();
-        let config_path = dir.join("config.toml");
-        fs::write(&config_path, "[features]\ncodex_hooks = false\n").unwrap();
+    fn hooks_are_on_when_nothing_says_otherwise() {
+        for (name, contents) in [
+            ("missing", None),
+            ("empty", Some("")),
+            ("no-features", Some("model = \"gpt-5\"\n")),
+            ("other-feature", Some("[features]\nother_feature = false\n")),
+            (
+                "enabled",
+                Some("[features]\nhooks = true\ncodex_hooks = true\n"),
+            ),
+            ("unparseable", Some("this is = = not toml")),
+        ] {
+            let path = config_with(name, contents);
+            assert_eq!(hooks_disabled_by(&path), None, "{name}");
+            cleanup(&path);
+        }
+    }
 
-        let outcome = ensure_codex_hooks_enabled(&config_path);
-        assert!(matches!(outcome, CodexFeatureOutcome::ExplicitlyDisabled));
-        let unchanged = fs::read_to_string(&config_path).unwrap();
-        assert_eq!(unchanged, "[features]\ncodex_hooks = false\n");
-        fs::remove_dir_all(&dir).ok();
+    #[test]
+    fn an_explicit_false_on_either_key_is_found_and_named() {
+        let current = config_with("hooks-false", Some("[features]\nhooks = false\n"));
+        assert_eq!(hooks_disabled_by(&current), Some("hooks"));
+        cleanup(&current);
+
+        let alias = config_with("alias-false", Some("[features]\ncodex_hooks = false\n"));
+        assert_eq!(hooks_disabled_by(&alias), Some("codex_hooks"));
+        cleanup(&alias);
+    }
+
+    #[test]
+    fn reading_the_config_never_changes_it() {
+        let contents = "# mine\nmodel = \"gpt-5\"\n\n[features]\nhooks = false\n";
+        let path = config_with("untouched", Some(contents));
+        hooks_disabled_by(&path);
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+        cleanup(&path);
     }
 }

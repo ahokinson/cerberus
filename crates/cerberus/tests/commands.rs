@@ -35,6 +35,26 @@ impl Sandbox {
         fs::write(path, reason).unwrap();
     }
 
+    /// Writes a `config.toml` that runs only the judgement head, with the
+    /// decision record on or off.
+    ///
+    /// The sandbox's `PATH` has no tirith or cupcake. With those heads
+    /// enabled a call is denied as unjudged, which is right and has tests of
+    /// its own; a test about rule scripts or the record turns the two heads
+    /// off the documented way instead.
+    fn judgement_only(&self, audit: bool) {
+        let config = self.root.join("config/cerberus/config.toml");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(
+            config,
+            format!(
+                "[heads]\nrisk = {{ disabled = true }}\npolicy = {{ disabled = true }}\n\n\
+                 [audit]\nenabled = {audit}\n"
+            ),
+        )
+        .unwrap();
+    }
+
     /// Puts an executable named `name` on the sandbox's PATH. `body` is a
     /// shell script; it runs with that same near-empty PATH, so it reaches
     /// real tools only by the absolute paths `real` finds.
@@ -42,6 +62,16 @@ impl Sandbox {
         use std::os::unix::fs::PermissionsExt;
         let path = self.root.join("bin").join(name);
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Puts a file named `name` on the sandbox's PATH that is marked
+    /// executable and cannot start, because its interpreter does not exist:
+    /// what a tool looks like once the files behind it have been removed.
+    fn dead_tool(&self, name: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.root.join("bin").join(name);
+        fs::write(&path, "#!/cerberus-test/no-such-interpreter\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
@@ -278,9 +308,7 @@ fn doctor_warns_about_an_unparseable_config_without_degrading_on_it() {
 #[test]
 fn guard_counts_allows_without_their_input_and_decisions_reports_them() {
     let sb = Sandbox::new("allow-audit");
-    let config = sb.root.join("config/cerberus/config.toml");
-    fs::create_dir_all(config.parent().unwrap()).unwrap();
-    fs::write(&config, "[audit]\nenabled = true\n").unwrap();
+    sb.judgement_only(true);
 
     let payload = r#"{"session_id":"s1","cwd":"/work","tool_name":"Bash","tool_input":{"command":"API_KEY=hunter2 ls -la"}}"#;
     let out = sb.run_with_stdin(&["guard"], payload);
@@ -300,6 +328,7 @@ fn guard_counts_allows_without_their_input_and_decisions_reports_them() {
 #[test]
 fn guard_counts_a_deny_per_session_and_violations_prints_it() {
     let sb = Sandbox::new("violations");
+    sb.judgement_only(false);
     let rules = sb.root.join("config/cerberus/rules");
     fs::create_dir_all(&rules).unwrap();
     fs::write(
@@ -323,10 +352,9 @@ fn guard_counts_a_deny_per_session_and_violations_prints_it() {
 #[test]
 fn decisions_names_the_rule_file_and_drills_down_to_its_calls() {
     let sb = Sandbox::new("drill");
-    let config = sb.root.join("config/cerberus/config.toml");
+    sb.judgement_only(true);
     let rules = sb.root.join("config/cerberus/rules");
     fs::create_dir_all(&rules).unwrap();
-    fs::write(&config, "[audit]\nenabled = true\n").unwrap();
     fs::write(
         rules.join("tripwire.rhai"),
         r#"fn check(cmd, cwd, input) { if cmd.contains("boom") { "Blocked (T-001): boom" } }"#,
@@ -352,10 +380,9 @@ fn decisions_names_the_rule_file_and_drills_down_to_its_calls() {
 #[test]
 fn allows_and_rules_surveys_read_the_record() {
     let sb = Sandbox::new("survey");
-    let config = sb.root.join("config/cerberus/config.toml");
+    sb.judgement_only(true);
     let rules = sb.root.join("config/cerberus/rules");
     fs::create_dir_all(&rules).unwrap();
-    fs::write(&config, "[audit]\nenabled = true\n").unwrap();
     fs::write(
         rules.join("tripwire.rhai"),
         r#"fn check(cmd, cwd, input) { if cmd.contains("boom") { "Blocked (T-001): boom" } }
@@ -438,9 +465,11 @@ fn init_migrates_legacy_state_and_wires_every_harness_it_finds() {
 esac"#
         ),
     );
-    for name in ["tirith", "opa", "claude", "codex", "hermes", "opencode"] {
+    for name in ["tirith", "opa", "hermes", "opencode"] {
         sb.tool(name, "exit 0");
     }
+    sb.tool("claude", "echo '2.1.358 (Claude Code)'");
+    sb.tool("codex", "echo 'codex-cli 0.180.0'");
     fs::create_dir_all(sb.root.join("home/.cursor")).unwrap();
     fs::create_dir_all(sb.root.join("state/guard")).unwrap();
     fs::create_dir_all(sb.root.join("state/cerberus")).unwrap();
@@ -448,7 +477,6 @@ esac"#
 
     let out = sb.run(&["init"]);
     let (text, problems) = (stdout(&out), stderr(&out));
-    assert_eq!(out.status.code(), Some(0), "{text}\n{problems}");
     assert!(text.contains("cupcake project: created"), "{text}");
     assert!(text.contains("cupcake store: created"), "{text}");
     assert!(text.contains("migration: removed"), "{text}");
@@ -458,12 +486,74 @@ esac"#
         assert!(sb.root.join(wired).is_file(), "{wired} should be written");
     }
 
-    let again = stdout(&sb.run(&["init"]));
+    // Both harnesses are new enough, so the guard hook blocks the call when
+    // it fails, with a timeout far shorter than either harness's default.
+    for wired in ["home/.claude/settings.json", "home/.codex/hooks.json"] {
+        let file: Value = serde_json::from_str(&read(&sb.root.join(wired))).unwrap();
+        let guard = &file["hooks"]["PreToolUse"][0]["hooks"][0];
+        assert_eq!(guard["command"], "cerberus guard", "{wired}");
+        assert_eq!(guard["onFailure"], "block", "{wired}");
+        assert_eq!(guard["timeout"], 60, "{wired}");
+    }
+    // cerberus no longer writes Codex's feature flag: hooks are on by default.
+    assert!(!sb.root.join("home/.codex/config.toml").exists());
+
+    // The one thing left is a person's: trusting the hooks Codex was given.
+    assert_eq!(out.status.code(), Some(1), "{text}\n{problems}");
+    assert!(problems.contains("1 outstanding problem"), "{problems}");
+    assert!(
+        problems.contains("Codex skips a hook until you trust its exact definition"),
+        "{problems}"
+    );
+
+    // Nothing changes on a second run, so there is nothing left to re-trust.
+    let again = sb.run(&["init"]);
+    assert_eq!(again.status.code(), Some(0), "{}", stderr(&again));
+    let again = stdout(&again);
     assert!(
         again.contains("cupcake project: already installed"),
         "{again}"
     );
     assert!(again.contains("refreshed"), "{again}");
+}
+
+#[test]
+fn init_leaves_out_the_failure_key_for_a_harness_too_old_to_know_it() {
+    let sb = Sandbox::new("init-old-harness");
+    sb.tool("claude", "echo '2.1.200 (Claude Code)'");
+    sb.tool("codex", "exit 0"); // prints no version at all
+    fs::create_dir_all(sb.root.join("home/.codex")).unwrap();
+    fs::write(
+        sb.root.join("home/.codex/config.toml"),
+        "[features]\nhooks = false\n",
+    )
+    .unwrap();
+
+    let problems = stderr(&sb.run(&["init"]));
+
+    assert!(
+        problems.contains("Claude Code 2.1.200 is older than 2.1.295"),
+        "{problems}"
+    );
+    assert!(
+        problems.contains("couldn't read Codex's version from `codex --version`"),
+        "{problems}"
+    );
+    assert!(
+        problems.contains("`[features] hooks = false` set explicitly"),
+        "{problems}"
+    );
+    for wired in ["home/.claude/settings.json", "home/.codex/hooks.json"] {
+        let file: Value = serde_json::from_str(&read(&sb.root.join(wired))).unwrap();
+        let guard = &file["hooks"]["PreToolUse"][0]["hooks"][0];
+        assert_eq!(guard["command"], "cerberus guard", "{wired}");
+        assert!(guard.get("onFailure").is_none(), "{wired}: {guard}");
+    }
+    assert_eq!(
+        read(&sb.root.join("home/.codex/config.toml")),
+        "[features]\nhooks = false\n",
+        "the user's own line is reported, never rewritten"
+    );
 }
 
 #[test]
@@ -569,13 +659,9 @@ fn source_add_list_sync_and_remove_round_trip_through_a_local_repo() {
 #[test]
 fn audit_tail_summary_and_export_read_the_same_record() {
     let sb = Sandbox::new("audit-read");
+    sb.judgement_only(true);
     let rules = sb.root.join("config/cerberus/rules");
     fs::create_dir_all(&rules).unwrap();
-    fs::write(
-        sb.root.join("config/cerberus/config.toml"),
-        "[audit]\nenabled = true\n",
-    )
-    .unwrap();
     fs::write(
         rules.join("tripwire.rhai"),
         r#"fn check(cmd, cwd, input) { if cmd.contains("boom") { "Blocked (T-001): boom, loudly" } }"#,
@@ -620,7 +706,8 @@ fn audit_tail_summary_and_export_read_the_same_record() {
 #[test]
 fn environment_awareness_reads_the_kube_context_and_terraform_workspace() {
     let sb = Sandbox::new("environment");
-    sb.run(&["init"]); // writes the shipped rule scripts
+    sb.judgement_only(false);
+    sb.run(&["init"]); // writes the shipped rule scripts, and keeps that config
     let call = |command: &str| {
         let payload = format!(
             r#"{{"session_id":"s1","cwd":"{}","tool_name":"Bash","tool_input":{{"command":"{command}"}}}}"#,
@@ -722,6 +809,8 @@ check)
       printf '%s\n' '{{"findings":[{{"rule_id":"custom_rule_match","custom_rule_id":"'"$id"'","severity":"HIGH","title":"fires"}}],"policy_path_used":"'"$used"'"}}'
       exit 1 ;;
     opaque) exit 1 ;;
+    warned) exit 2 ;;
+    weird) exit 3 ;;
     drift) printf '%s\n' '{{"findings":[],"policy_path_used":"/elsewhere/policy.yaml"}}'; exit 0 ;;
     *danger*|"rm -rf /home/guard-health/.config/cerberus")
       printf '%s\n' '{{"findings":[{{"rule_id":"curl_pipe_shell","severity":"CRITICAL","title":"Danger","description":"line one\n  line two"}}],"policy_path_used":"'"$used"'"}}'
@@ -803,11 +892,132 @@ fn guard_runs_risk_and_policy_through_the_tools_it_finds() {
     fs::write(repo.join(".tirith/policy.yaml"), "paranoia: 1\n").unwrap();
     assert!(guard_call(&sb, &repo, "do danger now").contains("Blocked by tirith"));
 
-    // policy: cupcake's verdict is passed through when it isn't an allow.
-    assert!(guard_call(&sb, cwd, "askme").contains("CERB-POL-002"));
-    assert!(guard_call(&sb, cwd, "crash").trim().is_empty());
-    assert!(guard_call(&sb, cwd, "emptyout").trim().is_empty());
+    // tirith warning (exit 2) lets the call through; a code outside its
+    // table is tirith failing, which denies.
+    assert!(guard_call(&sb, cwd, "warned").trim().is_empty());
+    let weird = guard_call(&sb, cwd, "weird");
+    assert!(weird.contains("could not evaluate this call"), "{weird}");
+    assert!(weird.contains("unexpected code (3)"), "{weird}");
+
+    // policy: cupcake's decision and reason are carried over when it isn't an
+    // allow, in cerberus's own shape.
+    let ask: Value = serde_json::from_str(guard_call(&sb, cwd, "askme").trim()).unwrap();
+    assert_eq!(ask["hookSpecificOutput"]["permissionDecision"], "ask");
+    assert_eq!(
+        ask["hookSpecificOutput"]["permissionDecisionReason"],
+        "CERB-POL-002: fake"
+    );
     assert!(guard_call(&sb, cwd, "ls").trim().is_empty());
+    // A cupcake that fails or prints nothing has not allowed anything.
+    let crash = guard_call(&sb, cwd, "crash");
+    assert!(crash.contains("\"permissionDecision\":\"deny\""), "{crash}");
+    assert!(
+        crash.contains("the policy (governance policy) head could not evaluate this call"),
+        "{crash}"
+    );
+    assert!(crash.contains("cupcake exited with code 1"), "{crash}");
+    let empty = guard_call(&sb, cwd, "emptyout");
+    assert!(empty.contains("cupcake printed nothing"), "{empty}");
+}
+
+/// One Bash call through `guard`, with the decision parsed.
+fn decision_for(sb: &Sandbox, payload: &str) -> Value {
+    let out = sb.run_with_stdin(&["guard"], payload);
+    assert!(out.status.success(), "{}", stderr(&out));
+    json(&out)["hookSpecificOutput"].clone()
+}
+
+#[test]
+fn guard_denies_an_event_it_cannot_read() {
+    let sb = Sandbox::new("unreadable-event");
+    sb.judgement_only(false);
+    for raw in ["", "definitely not json", "[]"] {
+        let decision = decision_for(&sb, raw);
+        assert_eq!(decision["permissionDecision"], "deny", "{raw:?}");
+        let reason = decision["permissionDecisionReason"].as_str().unwrap();
+        assert!(reason.contains("could not read"), "{reason}");
+    }
+}
+
+#[test]
+fn guard_denies_a_call_a_head_cannot_evaluate() {
+    // The default config with nothing installed: every head is enabled and
+    // neither tirith nor cupcake is on PATH.
+    let sb = Sandbox::new("broken-heads");
+
+    let bash = decision_for(
+        &sb,
+        r#"{"session_id":"s1","tool_name":"Bash","tool_input":{"command":"ls"}}"#,
+    );
+    assert_eq!(bash["permissionDecision"], "deny");
+    let reason = bash["permissionDecisionReason"].as_str().unwrap();
+    assert!(
+        reason.contains("the risk (general risk avoidance) head"),
+        "{reason}"
+    );
+    assert!(reason.contains("tirith not on PATH"), "{reason}");
+
+    // Not a shell call, so risk has nothing to scan and policy is the first
+    // head that cannot look.
+    let write = decision_for(
+        &sb,
+        r#"{"session_id":"s1","tool_name":"Write","tool_input":{"file_path":"/work/a.txt"}}"#,
+    );
+    let reason = write["permissionDecisionReason"].as_str().unwrap();
+    assert!(
+        reason.contains("the policy (governance policy) head"),
+        "{reason}"
+    );
+    assert!(reason.contains("cupcake not on PATH"), "{reason}");
+
+    // Each one is counted against the head that could not evaluate.
+    assert_eq!(
+        stdout(&sb.run(&["violations", "s1"])),
+        "risk=1\npolicy=1\njudgement=0\n"
+    );
+}
+
+#[test]
+fn guard_denies_when_a_tool_is_on_path_but_cannot_start() {
+    let sb = Sandbox::new("dead-tools");
+    let bash = r#"{"session_id":"s1","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
+
+    sb.dead_tool("tirith");
+    let decision = decision_for(&sb, bash);
+    assert_eq!(decision["permissionDecision"], "deny");
+    let reason = decision["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.contains("tirith could not run ("), "{reason}");
+
+    // With a scanner that works and a project for cupcake to be pointed at,
+    // the policy head is the one whose tool will not start.
+    fake_tirith(&sb);
+    fs::create_dir_all(
+        sb.root
+            .join("data/cerberus/cupcake/.cupcake/policies/claude"),
+    )
+    .unwrap();
+    sb.dead_tool("cupcake");
+    let decision = decision_for(&sb, bash);
+    let reason = decision["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.contains("cupcake could not run ("), "{reason}");
+}
+
+#[test]
+fn guard_denies_when_a_rule_script_cannot_run() {
+    let sb = Sandbox::new("broken-rule");
+    sb.judgement_only(false);
+    let rules = sb.root.join("config/cerberus/rules");
+    fs::create_dir_all(&rules).unwrap();
+    fs::write(rules.join("typo.rhai"), "fn check(cmd, cwd, input) { (((").unwrap();
+
+    let decision = decision_for(
+        &sb,
+        r#"{"session_id":"s1","tool_name":"Bash","tool_input":{"command":"ls"}}"#,
+    );
+    assert_eq!(decision["permissionDecision"], "deny");
+    let reason = decision["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.contains("typo.rhai does not compile"), "{reason}");
+    assert!(reason.contains(&rules.display().to_string()), "{reason}");
 }
 
 #[test]
@@ -950,6 +1160,7 @@ const REPO_DENY: &str =
 #[test]
 fn trust_approves_a_repos_cerberus_directory_and_the_guard_enforces_the_snapshot() {
     let sb = Sandbox::new("trust-judgement");
+    sb.judgement_only(false);
     let repo = make_repo(&sb, "app");
     let elsewhere = make_repo(&sb, "other");
     write_repo_file(&repo, ".cerberus/judgements/deny.rhai", REPO_DENY);

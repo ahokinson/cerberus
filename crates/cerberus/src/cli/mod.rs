@@ -116,7 +116,7 @@ pub fn run() {
     let cli = Cli::parse();
     let paths = Paths::from_env();
     match cli.command {
-        Command::Guard => guards::run(&paths),
+        Command::Guard => std::process::exit(guards::run(&paths)),
         Command::Gate => gates::run(&paths.degraded_sentinel()),
         Command::Health => healths::run(&paths),
         Command::Doctor { json } => std::process::exit(doctors::run(&paths, json)),

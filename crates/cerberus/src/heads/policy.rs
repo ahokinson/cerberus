@@ -1,16 +1,21 @@
 use crate::config::Paths;
-use crate::domain::permission_decision;
-use crate::process::command_exists;
+use crate::ports::Verdict;
+use crate::process::{HEAD_DEADLINE, command_exists, run_to_exit};
 use crate::repos;
+use serde_json::Value;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// Spawns `cupcake eval` against cerberus's own project and policy store,
-/// feeding it the raw hook event JSON. Returns `None` on any failure
-/// (missing binary, non-zero exit, empty output), so a broken layer never
-/// blocks work.
+/// feeding it the raw hook event JSON, and returns what it printed. `Err`
+/// says why there is nothing to read: the binary would not start, ran past
+/// its deadline, exited non-zero, or printed nothing.
+///
+/// Printing nothing is a failure, not an allow. cupcake 0.5.2 answers a
+/// plain allow with `{}`, and prints nothing (still exiting 0) only when it
+/// could not read the event at all.
 ///
 /// Both locations are passed explicitly rather than inherited from the
 /// process environment. cerberus used to run this with `current_dir` set to
@@ -34,29 +39,27 @@ use std::process::{Command, Stdio};
 /// `policy_dir` is the project phase's `.cupcake`: cerberus's own stub
 /// project, or an approved repo's (see [`write_repo_project`]), which adds
 /// that repo's policies without touching the global store.
-fn spawn_eval(paths: &Paths, policy_dir: &Path, input_json: &str) -> Option<String> {
-    let mut child = Command::new("cupcake")
+fn spawn_eval(paths: &Paths, policy_dir: &Path, input_json: &str) -> Result<String, String> {
+    let mut command = Command::new("cupcake");
+    command
         .args(["eval", "--harness", "claude"])
         .arg("--policy-dir")
         .arg(policy_dir)
         .arg("--global-config")
-        .arg(paths.cupcake_global_root())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    child.stdin.take()?.write_all(input_json.as_bytes()).ok()?;
-
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
-    let status = child.wait().ok()?;
-
-    if !status.success() || out.is_empty() {
-        return None;
+        .arg(paths.cupcake_global_root());
+    let (code, out) = run_to_exit(
+        "cupcake",
+        command,
+        Some(input_json.as_bytes()),
+        HEAD_DEADLINE,
+    )?;
+    if code != 0 {
+        return Err(format!("cupcake exited with code {code}"));
     }
-    Some(out)
+    if out.trim().is_empty() {
+        return Err("cupcake printed nothing, where an allow prints `{}`".to_string());
+    }
+    Ok(out)
 }
 
 /// True if `root` has a real cupcake project set up for the `claude`
@@ -76,25 +79,39 @@ pub fn global_installed(root: &Path) -> bool {
     root.join("policies/claude").is_dir()
 }
 
-/// True if `output`'s decision is present and isn't `"allow"`, meaning
-/// cupcake wants Claude Code to see this response (`deny`, `ask`, or any
-/// future decision kind) rather than a mechanical no-op that `guard` should
-/// silently move past on its way to the next head.
-fn wants_to_respond(output: &str) -> bool {
-    permission_decision(output).is_some_and(|d| d != "allow")
+/// Reads what `cupcake eval` printed as a verdict. A decision that is
+/// present and isn't `"allow"` (`deny`, `ask`, or any future kind) is a
+/// response the harness has to see; an explicit allow, or JSON carrying no
+/// decision at all (`{}`), is an allow. Text that isn't JSON is cupcake
+/// failing rather than answering.
+fn verdict_of(output: &str) -> Verdict {
+    let Ok(value) = serde_json::from_str::<Value>(output) else {
+        return Verdict::Broken("cupcake printed output that is not JSON".to_string());
+    };
+    let decision = value
+        .get("hookSpecificOutput")
+        .and_then(|specific| specific.get("permissionDecision"))
+        .and_then(Value::as_str);
+    match decision {
+        None | Some("allow") => Verdict::Allow,
+        Some(_) => Verdict::Respond(output.to_string()),
+    }
 }
 
 /// The `policy` part of `guard`: policy evaluation via the `cupcake`
-/// binary. Returns cupcake's own output verbatim whenever it wants to
-/// respond (deny or ask); `None` (missing binary, project not installed,
-/// eval failure, or an explicit/absent allow) means `guard` moves on to the
-/// next head.
-pub fn evaluate(paths: &Paths, cwd: &Path, raw_input: &str) -> Option<String> {
+/// binary. Responds with cupcake's own output whenever it wants to (deny
+/// or ask), allows on an explicit or absent decision, and is `Broken` when
+/// cupcake or its project is missing or the evaluation gives no answer.
+pub fn evaluate(paths: &Paths, cwd: &Path, raw_input: &str) -> Verdict {
     if !command_exists("cupcake") {
-        return None;
+        return Verdict::Broken("cupcake not on PATH".to_string());
     }
-    if !project_installed(&paths.cupcake_project_root()) {
-        return None;
+    let project = paths.cupcake_project_root();
+    if !project_installed(&project) {
+        return Verdict::Broken(format!(
+            "cerberus's cupcake project is missing ({}/.cupcake)",
+            project.display()
+        ));
     }
     // A repo's own `.cupcake/` is never read. An approved repo's
     // `.cerberus/policies` is, through a project of cerberus's making; if
@@ -109,11 +126,9 @@ pub fn evaluate(paths: &Paths, cwd: &Path, raw_input: &str) -> Option<String> {
         .map(|r| paths.cupcake_repo_policy_dir(&r.id))
         .find(|dir| dir.join("policies/claude").is_dir())
         .unwrap_or_else(|| paths.cupcake_policy_dir());
-    let out = spawn_eval(paths, &policy_dir, raw_input)?;
-    if wants_to_respond(&out) {
-        Some(out)
-    } else {
-        None
+    match spawn_eval(paths, &policy_dir, raw_input) {
+        Ok(out) => verdict_of(&out),
+        Err(why) => Verdict::Broken(why),
     }
 }
 
@@ -270,14 +285,17 @@ mod tests {
             .to_string()
         };
         let denial = |tool: &str, tool_input: serde_json::Value| -> String {
-            let out = evaluate(&paths, Path::new("/repo"), &event(tool, tool_input))
-                .unwrap_or_else(|| panic!("expected {tool} to be denied, got an allow"));
+            let out = response(evaluate(
+                &paths,
+                Path::new("/repo"),
+                &event(tool, tool_input),
+            ));
             assert!(is_deny(&out), "{out}");
             out
         };
         let allows = |tool: &str, tool_input: serde_json::Value| {
             let out = evaluate(&paths, Path::new("/repo"), &event(tool, tool_input));
-            assert!(out.is_none(), "expected an allow, got {out:?}");
+            assert_eq!(out, Verdict::Allow, "expected an allow");
         };
 
         // CERB-POL-001: sandbox-integrity.rego
@@ -356,48 +374,84 @@ deny contains decision if {
         )
         .unwrap();
         let bash = event("Bash", json!({"command": "deploy-to-prod now"}));
-        assert!(
-            evaluate(&paths, &repo, &bash).is_none(),
+        assert_eq!(
+            evaluate(&paths, &repo, &bash),
+            Verdict::Allow,
             "an unapproved .cerberus/ must enforce nothing"
         );
 
         let outcome = crate::repos::trust(&paths, &repo).unwrap();
         assert!(matches!(outcome, crate::repos::Outcome::Approved { .. }));
-        let out = evaluate(&paths, &repo, &bash).expect("the repo's policy should deny");
+        let out = response(evaluate(&paths, &repo, &bash));
         assert!(is_deny(&out) && out.contains("no prod deploys"), "{out}");
         let global_inside_repo = event(
             "Bash",
             json!({"command": "ls", "dangerouslyDisableSandbox": true}),
         );
-        let out = evaluate(&paths, &repo, &global_inside_repo)
-            .expect("cerberus's own policies must still deny inside an approved repo");
+        // cerberus's own policies must still deny inside an approved repo.
+        let out = response(evaluate(&paths, &repo, &global_inside_repo));
         assert!(out.contains("dangerouslyDisableSandbox"), "{out}");
-        assert!(
-            evaluate(&paths, Path::new("/repo"), &bash).is_none(),
+        assert_eq!(
+            evaluate(&paths, Path::new("/repo"), &bash),
+            Verdict::Allow,
             "another repo must not inherit it"
         );
 
         fs::remove_dir_all(&root).ok();
     }
 
-    #[test]
-    fn wants_to_respond_true_for_deny_and_ask() {
-        assert!(wants_to_respond(
-            r#"{"hookSpecificOutput":{"permissionDecision":"deny"}}"#
-        ));
-        assert!(wants_to_respond(
-            r#"{"hookSpecificOutput":{"permissionDecision":"ask"}}"#
-        ));
+    /// The hook output a head responded with, or a panic naming what it did
+    /// instead.
+    fn response(verdict: Verdict) -> String {
+        match verdict {
+            Verdict::Respond(out) => out,
+            other => panic!("expected a response, got {other:?}"),
+        }
     }
 
     #[test]
-    fn wants_to_respond_false_for_allow_or_absent_decision() {
-        assert!(!wants_to_respond(
-            r#"{"hookSpecificOutput":{"permissionDecision":"allow"}}"#
+    fn a_deny_or_an_ask_is_a_response() {
+        for decision in ["deny", "ask"] {
+            let out = format!(r#"{{"hookSpecificOutput":{{"permissionDecision":"{decision}"}}}}"#);
+            assert_eq!(verdict_of(&out), Verdict::Respond(out.clone()));
+        }
+    }
+
+    #[test]
+    fn an_explicit_or_absent_decision_is_an_allow() {
+        assert_eq!(
+            verdict_of(r#"{"hookSpecificOutput":{"permissionDecision":"allow"}}"#),
+            Verdict::Allow
+        );
+        assert_eq!(verdict_of(r#"{"hookSpecificOutput":{}}"#), Verdict::Allow);
+        // What cupcake 0.5.2 prints for a call no policy objects to.
+        assert_eq!(verdict_of("{}"), Verdict::Allow);
+    }
+
+    #[test]
+    fn output_that_is_not_json_is_broken_not_an_allow() {
+        assert!(matches!(verdict_of("not json"), Verdict::Broken(_)));
+        assert!(matches!(verdict_of(""), Verdict::Broken(_)));
+    }
+
+    #[test]
+    fn a_missing_binary_or_project_is_broken_not_an_allow() {
+        let root = temp_dir().join(format!(
+            "cerberus-cupcake-test-{}-broken",
+            std::process::id()
         ));
-        assert!(!wants_to_respond(r#"{"hookSpecificOutput":{}}"#));
-        assert!(!wants_to_respond("not json"));
-        assert!(!wants_to_respond(""));
+        let _ = fs::remove_dir_all(&root);
+        let paths = Paths {
+            state_home: root.join("state"),
+            data_home: root.join("data"),
+            config_home: root.join("config"),
+            cache_home: root.join("cache"),
+            home: root.join("home"),
+        };
+        // No project was ever scaffolded under this scratch tree, so whether
+        // or not cupcake is installed here the head cannot evaluate.
+        let verdict = evaluate(&paths, Path::new("/"), "{}");
+        assert!(matches!(verdict, Verdict::Broken(_)), "{verdict:?}");
     }
 
     #[test]
