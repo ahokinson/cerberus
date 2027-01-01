@@ -1,16 +1,23 @@
 use crate::config::Paths;
-use crate::domain::permission_decision;
-use crate::process::command_exists;
+use crate::domain::shell_command;
+use crate::heads::judgement::tool;
+use crate::ports::Verdict;
+use crate::process::{HEAD_DEADLINE, command_exists, run_to_exit};
 use crate::repos;
+use serde_json::{Value, json};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// Spawns `cupcake eval` against cerberus's own project and policy store,
-/// feeding it the raw hook event JSON. Returns `None` on any failure
-/// (missing binary, non-zero exit, empty output), so a broken layer never
-/// blocks work.
+/// feeding it the raw hook event JSON, and returns what it printed. `Err`
+/// says why there is nothing to read: the binary would not start, ran past
+/// its deadline, exited non-zero, or printed nothing.
+///
+/// Printing nothing is a failure, not an allow. cupcake 0.5.2 answers a
+/// plain allow with `{}`, and prints nothing (still exiting 0) only when it
+/// could not read the event at all.
 ///
 /// Both locations are passed explicitly rather than inherited from the
 /// process environment. cerberus used to run this with `current_dir` set to
@@ -34,29 +41,27 @@ use std::process::{Command, Stdio};
 /// `policy_dir` is the project phase's `.cupcake`: cerberus's own stub
 /// project, or an approved repo's (see [`write_repo_project`]), which adds
 /// that repo's policies without touching the global store.
-fn spawn_eval(paths: &Paths, policy_dir: &Path, input_json: &str) -> Option<String> {
-    let mut child = Command::new("cupcake")
+fn spawn_eval(paths: &Paths, policy_dir: &Path, input_json: &str) -> Result<String, String> {
+    let mut command = Command::new("cupcake");
+    command
         .args(["eval", "--harness", "claude"])
         .arg("--policy-dir")
         .arg(policy_dir)
         .arg("--global-config")
-        .arg(paths.cupcake_global_root())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    child.stdin.take()?.write_all(input_json.as_bytes()).ok()?;
-
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
-    let status = child.wait().ok()?;
-
-    if !status.success() || out.is_empty() {
-        return None;
+        .arg(paths.cupcake_global_root());
+    let (code, out) = run_to_exit(
+        "cupcake",
+        command,
+        Some(input_json.as_bytes()),
+        HEAD_DEADLINE,
+    )?;
+    if code != 0 {
+        return Err(format!("cupcake exited with code {code}"));
     }
-    Some(out)
+    if out.trim().is_empty() {
+        return Err("cupcake printed nothing, where an allow prints `{}`".to_string());
+    }
+    Ok(out)
 }
 
 /// True if `root` has a real cupcake project set up for the `claude`
@@ -76,25 +81,116 @@ pub fn global_installed(root: &Path) -> bool {
     root.join("policies/claude").is_dir()
 }
 
-/// True if `output`'s decision is present and isn't `"allow"`, meaning
-/// cupcake wants Claude Code to see this response (`deny`, `ask`, or any
-/// future decision kind) rather than a mechanical no-op that `guard` should
-/// silently move past on its way to the next head.
-fn wants_to_respond(output: &str) -> bool {
-    permission_decision(output).is_some_and(|d| d != "allow")
+/// Reads what `cupcake eval` printed as a verdict. A decision that is
+/// present and isn't `"allow"` (`deny`, `ask`, or any future kind) is a
+/// response the harness has to see; an explicit allow, or JSON carrying no
+/// decision at all (`{}`), is an allow. Text that isn't JSON is cupcake
+/// failing rather than answering.
+fn verdict_of(output: &str) -> Verdict {
+    let Ok(value) = serde_json::from_str::<Value>(output) else {
+        return Verdict::Broken("cupcake printed output that is not JSON".to_string());
+    };
+    let decision = value
+        .get("hookSpecificOutput")
+        .and_then(|specific| specific.get("permissionDecision"))
+        .and_then(Value::as_str);
+    match decision {
+        None | Some("allow") => Verdict::Allow,
+        Some(_) => Verdict::Respond(output.to_string()),
+    }
+}
+
+/// The key cerberus adds to the event it hands cupcake. See [`annotated`].
+const ANNOTATION: &str = "cerberus";
+
+/// The event as cupcake is handed it: the canonical event, plus what only
+/// cerberus can work out and a policy needs in order to decide.
+///
+/// A Rego policy sees the event and nothing else. It cannot know where the
+/// guard's own files are on this machine (they move with `XDG_*`), and it
+/// cannot resolve a path: `..`, `~`, a relative path and a symlink are all
+/// opaque strings to it. So the question "does this call name one of the
+/// guard's files" is answered here, with `tool::guard_paths_named`, and the
+/// answer rides along as `cerberus.guard_paths`: the paths, as the tool
+/// wrote them, that are the guard's. Empty when there are none.
+///
+/// `guard-self-protection.rego` reads that list instead of matching the
+/// path against the guard's directory names, which also matched any
+/// checkout living in a directory called `cerberus`.
+fn annotated(paths: &Paths, cwd: &Path, input: &Value) -> Value {
+    let mut event = input.clone();
+    if let Some(fields) = event.as_object_mut() {
+        let guard_paths = tool::guard_paths_named(input, cwd, &paths.guard_paths());
+        fields.insert(
+            ANNOTATION.to_string(),
+            json!({ "guard_paths": guard_paths }),
+        );
+        complete(fields, input, cwd);
+    }
+    event
+}
+
+/// The envelope fields cupcake will not read an event without, and wants as
+/// strings, that a harness may have nothing to put in.
+const REQUIRED_STRINGS: [&str; 2] = ["session_id", "transcript_path"];
+
+/// The tool name a call is given when it names none and is read as a shell
+/// command (`domain::shell_command`), so cupcake routes it as one too.
+const SHELL_TOOL: &str = "Bash";
+
+/// Fills in what cupcake needs in order to read the event at all.
+///
+/// cupcake parses the event as Claude Code's own hook input. It refuses one
+/// whose `session_id`, `transcript_path` or `cwd` is missing or is not a
+/// string, and one with no `tool_name` or no `tool_input` (confirmed
+/// against 0.5.2, field by field). Claude Code always sends all five. The
+/// events cerberus builds for Cursor, and the ones its Hermes and opencode
+/// plugins send, carry no transcript path, and a session id can be null.
+///
+/// Left as they came, cupcake exits non-zero on every one of those. That
+/// used to be read as an allow, so the policy head never judged those
+/// harnesses' calls at all, and is now read as a head that could not
+/// evaluate, which would deny every one of them.
+///
+/// Nothing is invented here that a policy could act on: an empty string
+/// where the harness had nothing to say, the directory the call is being
+/// judged in, and the tool name cerberus itself reads the call as.
+fn complete(fields: &mut serde_json::Map<String, Value>, input: &Value, cwd: &Path) {
+    let is_string = |fields: &serde_json::Map<String, Value>, key: &str| {
+        fields.get(key).is_some_and(Value::is_string)
+    };
+    for key in REQUIRED_STRINGS {
+        if !is_string(fields, key) {
+            fields.insert(key.to_string(), json!(""));
+        }
+    }
+    if !is_string(fields, "cwd") {
+        fields.insert("cwd".to_string(), json!(cwd.to_string_lossy()));
+    }
+    if !is_string(fields, "tool_name") && shell_command(input).is_some() {
+        fields.insert("tool_name".to_string(), json!(SHELL_TOOL));
+    }
+    if !fields.contains_key("tool_input") {
+        fields.insert("tool_input".to_string(), json!({}));
+    }
 }
 
 /// The `policy` part of `guard`: policy evaluation via the `cupcake`
-/// binary. Returns cupcake's own output verbatim whenever it wants to
-/// respond (deny or ask); `None` (missing binary, project not installed,
-/// eval failure, or an explicit/absent allow) means `guard` moves on to the
-/// next head.
-pub fn evaluate(paths: &Paths, cwd: &Path, raw_input: &str) -> Option<String> {
+/// binary. Responds with cupcake's own output whenever it wants to (deny
+/// or ask), allows on an explicit or absent decision, and is `Broken` when
+/// cupcake or its project is missing or the evaluation gives no answer.
+///
+/// `input` is the canonical event. cupcake is handed it [`annotated`].
+pub fn evaluate(paths: &Paths, cwd: &Path, input: &Value) -> Verdict {
     if !command_exists("cupcake") {
-        return None;
+        return Verdict::Broken("cupcake not on PATH".to_string());
     }
-    if !project_installed(&paths.cupcake_project_root()) {
-        return None;
+    let project = paths.cupcake_project_root();
+    if !project_installed(&project) {
+        return Verdict::Broken(format!(
+            "cerberus's cupcake project is missing ({}/.cupcake)",
+            project.display()
+        ));
     }
     // A repo's own `.cupcake/` is never read. An approved repo's
     // `.cerberus/policies` is, through a project of cerberus's making; if
@@ -103,17 +199,15 @@ pub fn evaluate(paths: &Paths, cwd: &Path, raw_input: &str) -> Option<String> {
     //
     // cupcake takes one project, so of the approved repos the call touches
     // the first that ships `policies/` supplies it.
-    let input: serde_json::Value = serde_json::from_str(raw_input).unwrap_or_default();
-    let policy_dir = repos::approved_for(paths, cwd, &input)
+    let policy_dir = repos::approved_for(paths, cwd, input)
         .iter()
         .map(|r| paths.cupcake_repo_policy_dir(&r.id))
         .find(|dir| dir.join("policies/claude").is_dir())
         .unwrap_or_else(|| paths.cupcake_policy_dir());
-    let out = spawn_eval(paths, &policy_dir, raw_input)?;
-    if wants_to_respond(&out) {
-        Some(out)
-    } else {
-        None
+    let event = annotated(paths, cwd, input).to_string();
+    match spawn_eval(paths, &policy_dir, &event) {
+        Ok(out) => verdict_of(&out),
+        Err(why) => Verdict::Broken(why),
     }
 }
 
@@ -267,17 +361,19 @@ mod tests {
                 "tool_name": tool,
                 "tool_input": tool_input,
             })
-            .to_string()
         };
         let denial = |tool: &str, tool_input: serde_json::Value| -> String {
-            let out = evaluate(&paths, Path::new("/repo"), &event(tool, tool_input))
-                .unwrap_or_else(|| panic!("expected {tool} to be denied, got an allow"));
+            let out = response(evaluate(
+                &paths,
+                Path::new("/repo"),
+                &event(tool, tool_input),
+            ));
             assert!(is_deny(&out), "{out}");
             out
         };
         let allows = |tool: &str, tool_input: serde_json::Value| {
             let out = evaluate(&paths, Path::new("/repo"), &event(tool, tool_input));
-            assert!(out.is_none(), "expected an allow, got {out:?}");
+            assert_eq!(out, Verdict::Allow, "expected an allow");
         };
 
         // CERB-POL-001: sandbox-integrity.rego
@@ -306,20 +402,32 @@ mod tests {
 
         // CERB-POL-004: guard-self-protection.rego. The denied path is built
         // from the scratch `Paths` rather than hardcoded, so this stays
-        // honest about what the policy's regex actually has to match.
+        // honest about which paths cerberus reports to the policy as its own.
         let out = denial(
             "Write",
             json!({"file_path": paths.rule_scripts_dir().join("sandbox-integrity.rhai")}),
         );
-        assert!(out.contains("cerberus's, tirith's, or cupcake's"), "{out}");
+        assert!(out.contains("the guard's own files"), "{out}");
         allows("Write", json!({"file_path": "/repo/src/lib.rs"}));
+        // A checkout that merely lives in a directory named like the guard's
+        // is nobody's runtime configuration.
+        allows(
+            "Write",
+            json!({"file_path": "/repo/cerberus/crates/cerberus/rules/git-safety.rhai"}),
+        );
 
-        // The relocated store is covered too: cerberus's own policy
-        // directory has to be self-protected at its new path, not the old
-        // `custom/cerberus/` one.
+        // The rest of what the guard depends on is covered the same way:
+        // its policy store, its state, and a harness's hook configuration,
+        // however the path is spelled.
         denial(
             "Write",
             json!({"file_path": paths.cupcake_policies_dir().join("sandbox-integrity.rego")}),
+        );
+        denial("Edit", json!({"file_path": paths.health_file()}));
+        denial("Write", json!({"file_path": paths.codex_hooks_json()}));
+        denial(
+            "Edit",
+            json!({"file_path": "/repo/src/../.claude/settings.local.json"}),
         );
 
         // A repo's approved `.cerberus/policies` rides in cupcake's project
@@ -356,48 +464,208 @@ deny contains decision if {
         )
         .unwrap();
         let bash = event("Bash", json!({"command": "deploy-to-prod now"}));
-        assert!(
-            evaluate(&paths, &repo, &bash).is_none(),
+        assert_eq!(
+            evaluate(&paths, &repo, &bash),
+            Verdict::Allow,
             "an unapproved .cerberus/ must enforce nothing"
         );
 
         let outcome = crate::repos::trust(&paths, &repo).unwrap();
         assert!(matches!(outcome, crate::repos::Outcome::Approved { .. }));
-        let out = evaluate(&paths, &repo, &bash).expect("the repo's policy should deny");
+        let out = response(evaluate(&paths, &repo, &bash));
         assert!(is_deny(&out) && out.contains("no prod deploys"), "{out}");
         let global_inside_repo = event(
             "Bash",
             json!({"command": "ls", "dangerouslyDisableSandbox": true}),
         );
-        let out = evaluate(&paths, &repo, &global_inside_repo)
-            .expect("cerberus's own policies must still deny inside an approved repo");
+        // cerberus's own policies must still deny inside an approved repo.
+        let out = response(evaluate(&paths, &repo, &global_inside_repo));
         assert!(out.contains("dangerouslyDisableSandbox"), "{out}");
-        assert!(
-            evaluate(&paths, Path::new("/repo"), &bash).is_none(),
+        assert_eq!(
+            evaluate(&paths, Path::new("/repo"), &bash),
+            Verdict::Allow,
             "another repo must not inherit it"
         );
 
         fs::remove_dir_all(&root).ok();
     }
 
-    #[test]
-    fn wants_to_respond_true_for_deny_and_ask() {
-        assert!(wants_to_respond(
-            r#"{"hookSpecificOutput":{"permissionDecision":"deny"}}"#
-        ));
-        assert!(wants_to_respond(
-            r#"{"hookSpecificOutput":{"permissionDecision":"ask"}}"#
-        ));
+    /// The hook output a head responded with, or a panic naming what it did
+    /// instead.
+    fn response(verdict: Verdict) -> String {
+        match verdict {
+            Verdict::Respond(out) => out,
+            other => panic!("expected a response, got {other:?}"),
+        }
     }
 
     #[test]
-    fn wants_to_respond_false_for_allow_or_absent_decision() {
-        assert!(!wants_to_respond(
-            r#"{"hookSpecificOutput":{"permissionDecision":"allow"}}"#
+    fn a_deny_or_an_ask_is_a_response() {
+        for decision in ["deny", "ask"] {
+            let out = format!(r#"{{"hookSpecificOutput":{{"permissionDecision":"{decision}"}}}}"#);
+            assert_eq!(verdict_of(&out), Verdict::Respond(out.clone()));
+        }
+    }
+
+    #[test]
+    fn an_explicit_or_absent_decision_is_an_allow() {
+        assert_eq!(
+            verdict_of(r#"{"hookSpecificOutput":{"permissionDecision":"allow"}}"#),
+            Verdict::Allow
+        );
+        assert_eq!(verdict_of(r#"{"hookSpecificOutput":{}}"#), Verdict::Allow);
+        // What cupcake 0.5.2 prints for a call no policy objects to.
+        assert_eq!(verdict_of("{}"), Verdict::Allow);
+    }
+
+    #[test]
+    fn output_that_is_not_json_is_broken_not_an_allow() {
+        assert!(matches!(verdict_of("not json"), Verdict::Broken(_)));
+        assert!(matches!(verdict_of(""), Verdict::Broken(_)));
+    }
+
+    #[test]
+    fn a_missing_binary_or_project_is_broken_not_an_allow() {
+        let root = temp_dir().join(format!(
+            "cerberus-cupcake-test-{}-broken",
+            std::process::id()
         ));
-        assert!(!wants_to_respond(r#"{"hookSpecificOutput":{}}"#));
-        assert!(!wants_to_respond("not json"));
-        assert!(!wants_to_respond(""));
+        let _ = fs::remove_dir_all(&root);
+        let paths = Paths {
+            state_home: root.join("state"),
+            data_home: root.join("data"),
+            config_home: root.join("config"),
+            cache_home: root.join("cache"),
+            home: root.join("home"),
+        };
+        // No project was ever scaffolded under this scratch tree, so whether
+        // or not cupcake is installed here the head cannot evaluate.
+        let verdict = evaluate(&paths, Path::new("/"), &json!({}));
+        assert!(matches!(verdict, Verdict::Broken(_)), "{verdict:?}");
+    }
+
+    #[test]
+    fn the_event_cupcake_gets_says_which_of_its_paths_are_the_guards() {
+        let root = Path::new("/cerberus-policy-test/home/someone");
+        let paths = Paths {
+            state_home: root.join(".local/state"),
+            data_home: root.join(".local/share"),
+            config_home: root.join(".config"),
+            cache_home: root.join(".cache"),
+            home: root.to_path_buf(),
+        };
+        let cwd = root.join("work/app");
+        let write = |file_path: &str| json!({ "tool_name": "Write", "tool_input": { "file_path": file_path } });
+
+        let guarded = annotated(&paths, &cwd, &write("../../.config/cerberus/config.toml"));
+        assert_eq!(
+            guarded["cerberus"]["guard_paths"],
+            json!(["../../.config/cerberus/config.toml"])
+        );
+        // The event itself is passed on untouched beside the annotation.
+        assert_eq!(guarded["tool_name"], "Write");
+        assert_eq!(
+            guarded["tool_input"]["file_path"],
+            "../../.config/cerberus/config.toml"
+        );
+
+        let ordinary = annotated(&paths, &cwd, &write("src/main.rs"));
+        assert_eq!(ordinary["cerberus"]["guard_paths"], json!([]));
+
+        // Whatever an event already carried under that key is replaced: the
+        // annotation is cerberus's to write, not the harness's.
+        let mut forged = write(".claude/settings.json");
+        forged["cerberus"] = json!({ "guard_paths": [] });
+        let annotated_forged = annotated(&paths, &cwd, &forged);
+        assert_eq!(
+            annotated_forged["cerberus"]["guard_paths"],
+            json!([".claude/settings.json"])
+        );
+    }
+
+    /// Paths for a machine that exists nowhere, for the tests that only
+    /// build the event.
+    fn nowhere() -> Paths {
+        let root = Path::new("/cerberus-policy-test/home/someone");
+        Paths {
+            state_home: root.join(".local/state"),
+            data_home: root.join(".local/share"),
+            config_home: root.join(".config"),
+            cache_home: root.join(".cache"),
+            home: root.to_path_buf(),
+        }
+    }
+
+    /// The five fields cupcake refuses an event without.
+    fn cupcake_can_read(event: &Value) -> bool {
+        ["session_id", "transcript_path", "cwd", "tool_name"]
+            .iter()
+            .all(|key| event[key].is_string())
+            && event.get("tool_input").is_some()
+    }
+
+    #[test]
+    fn an_event_from_claude_code_is_handed_over_as_it_came() {
+        let event = json!({
+            "session_id": "s1",
+            "transcript_path": "/home/someone/.claude/projects/x.jsonl",
+            "cwd": "/work/app",
+            "hook_event_name": "PreToolUse",
+            "permission_mode": "bypassPermissions",
+            "tool_name": "Bash",
+            "tool_input": { "command": "ls" },
+        });
+        let mut handed = annotated(&nowhere(), Path::new("/elsewhere"), &event);
+        assert!(cupcake_can_read(&handed));
+        handed.as_object_mut().unwrap().remove(ANNOTATION);
+        assert_eq!(handed, event, "nothing but the annotation was added");
+    }
+
+    #[test]
+    fn an_event_from_a_harness_with_less_to_say_is_completed_for_cupcake() {
+        // What cerberus builds from a Cursor shell hook: no transcript, and a
+        // session id that is null when Cursor sent none.
+        let cursor = crate::harnesses::cursor::to_canonical(&json!({
+            "hook_event_name": "beforeShellExecution",
+            "cwd": "/work/app",
+            "command": "ls",
+        }))
+        .unwrap();
+        assert!(!cupcake_can_read(&cursor), "{cursor}");
+
+        let handed = annotated(&nowhere(), Path::new("/work/app"), &cursor);
+        assert!(cupcake_can_read(&handed), "{handed}");
+        assert_eq!(handed["session_id"], "");
+        assert_eq!(handed["transcript_path"], "");
+        assert_eq!(handed["cwd"], "/work/app");
+        assert_eq!(handed["tool_input"]["command"], "ls");
+    }
+
+    #[test]
+    fn what_is_filled_in_is_what_the_call_is_being_judged_as() {
+        // No `cwd`, no `tool_name`, and a command: cerberus reads this as a
+        // shell call run from the directory it was given.
+        let bare = json!({ "tool_input": { "command": "ls" } });
+        let handed = annotated(&nowhere(), Path::new("/judged/here"), &bare);
+        assert!(cupcake_can_read(&handed), "{handed}");
+        assert_eq!(handed["cwd"], "/judged/here");
+        assert_eq!(handed["tool_name"], "Bash");
+
+        // No `tool_input` at all is an empty one.
+        let no_input = json!({ "session_id": "s", "cwd": "/w", "tool_name": "SomeTool" });
+        let handed = annotated(&nowhere(), Path::new("/w"), &no_input);
+        assert_eq!(handed["tool_input"], json!({}));
+        assert_eq!(handed["tool_name"], "SomeTool");
+    }
+
+    #[test]
+    fn a_call_that_names_no_tool_and_runs_no_command_is_left_for_cupcake_to_refuse() {
+        // There is nothing to read it as, and a call nobody can read is not
+        // one to let through.
+        let unreadable = json!({ "session_id": "s", "tool_input": { "file_path": "/w/a" } });
+        let handed = annotated(&nowhere(), Path::new("/w"), &unreadable);
+        assert!(handed.get("tool_name").is_none());
+        assert!(!cupcake_can_read(&handed));
     }
 
     #[test]

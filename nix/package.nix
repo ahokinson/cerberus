@@ -10,7 +10,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "cerberus";
-  version = "0.1.3";
+  version = "0.1.4";
 
   # An explicit allowlist, never a raw `../.`: Nix's directory copy has no
   # notion of `.gitignore`, and the repo root holds plenty that has nothing
@@ -25,7 +25,7 @@ rustPlatform.buildRustPackage {
     ];
   };
 
-  cargoHash = "sha256-bdFYdAUPgVj2CODqtzOrb0bwMJhFI3btl4Ao9dF1YTs=";
+  cargoHash = "sha256-zi2MbgM9p7fn/mpGRJxJOpN74LPAYDLx/p/0/TyGjpQ=";
 
   cargoBuildFlags = [
     "-p"

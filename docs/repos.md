@@ -90,5 +90,7 @@ apply into `.cerberus/` and run `cerberus trust`.
   repo's tirith policy replaced cerberus's overlay in that repo. It is now
   ignored, so a stricter team posture there stops applying until its rules are
   moved into `.cerberus/risks/` and approved. `cerberus doctor` flags it.
-- **Runaway scripts.** A Rhai script is cut off after a fixed operation budget
-  and fails open for that script alone.
+- **Runaway scripts.** A Rhai script is cut off after a fixed operation
+  budget, and the call it was judging is denied: a script that could not
+  finish has not allowed anything. The same goes for one that raises, and
+  for one that does not compile, which `cerberus doctor` names.

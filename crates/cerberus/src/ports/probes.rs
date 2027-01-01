@@ -22,4 +22,8 @@ pub trait Environment {
     /// Judgement head: `None` when the rule scripts load and block the
     /// canaries, else the problem text.
     fn rule_scripts_problem(&self) -> Option<String>;
+
+    /// Judgement head: one message for each rule script, in any layer, that
+    /// can't be read or doesn't compile. Empty when they all do.
+    fn rule_scripts_that_do_not_compile(&self) -> Vec<String>;
 }

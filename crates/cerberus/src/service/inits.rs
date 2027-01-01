@@ -16,13 +16,43 @@ use std::process::Command;
 /// `rules_dir`, creating it if needed. Overwrites only the known filenames;
 /// any other `.rhai` file already there (a personal rule) is left alone.
 /// Returns the number of scripts written.
+///
+/// Each is left read-only, as the nix package already installs them. The
+/// guard refuses the agent's writes to these files; the mode is for
+/// everything that doesn't go through the guard, and it makes a careless
+/// edit fail instead of quietly changing what is enforced until the next
+/// `init`.
 fn write_rule_scripts(rules_dir: &Path) -> io::Result<usize> {
     fs::create_dir_all(rules_dir)?;
     for (name, contents) in embedded::RULES {
-        fs::write(rules_dir.join(name), contents)?;
+        let path = rules_dir.join(name);
+        // A read-only file from the last run can't be written over in place.
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        fs::write(&path, contents)?;
+        make_read_only(&path)?;
     }
     Ok(embedded::RULES.len())
 }
+
+#[cfg(unix)]
+fn make_read_only(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(SHIPPED_RULE_MODE))
+}
+
+#[cfg(not(unix))]
+fn make_read_only(path: &Path) -> io::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions)
+}
+
+/// Read for everyone, write for nobody.
+#[cfg(unix)]
+const SHIPPED_RULE_MODE: u32 = 0o444;
 
 /// Writes cerberus's shipped Rego policies (`embedded::CUPCAKE_POLICIES`)
 /// into `dir` — cerberus's own cupcake store's policy directory (see
@@ -82,6 +112,13 @@ judgement = { disabled = false } # contextual bad decisions: Rhai situational ch
 # `cerberus audit --help` and SECURITY.md before turning this on.
 [audit]
 enabled = false
+
+# A session is locked once the heads have denied this many of its tool calls:
+# every call in it is then denied until a human runs `cerberus unlock
+# <session>` in a terminal. It stops an agent that nobody is watching from
+# rewording a denied call all night. 0 switches the lockout off.
+[guard]
+max_denies = 20
 
 # Layered policy sources: named, independently syncable rule/policy bundles
 # (e.g. a team repo) that stack on top of the rules above. Managed via
@@ -469,21 +506,26 @@ mod tests {
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(root.join("state/guard")).unwrap();
         fs::write(root.join("state/guard/degraded"), "x").unwrap();
-        for name in ["violations-s1.state", "audit.jsonl", "audit.jsonl.1"] {
-            fs::write(state.join(name), "x").unwrap();
-        }
-        for name in ["cerberus.db", "degraded", "violations-notes.txt"] {
+        // `degraded` is the sentinel the health record replaced.
+        let legacy = [
+            "violations-s1.state",
+            "audit.jsonl",
+            "audit.jsonl.1",
+            "degraded",
+        ];
+        let current = ["cerberus.db", "health.json", "violations-notes.txt"];
+        for name in legacy.iter().chain(&current) {
             fs::write(state.join(name), "x").unwrap();
         }
 
         let removed = remove_legacy(&paths);
 
-        assert_eq!(removed.len(), 4, "{removed:?}");
+        assert_eq!(removed.len(), legacy.len() + 1, "{removed:?}");
         assert!(!root.join("state/guard").exists());
-        for name in ["violations-s1.state", "audit.jsonl", "audit.jsonl.1"] {
+        for name in legacy {
             assert!(!state.join(name).exists(), "{name} should be gone");
         }
-        for name in ["cerberus.db", "degraded", "violations-notes.txt"] {
+        for name in current {
             assert!(state.join(name).exists(), "{name} must stay");
         }
         assert!(remove_legacy(&paths).is_empty(), "second run is a no-op");
@@ -534,6 +576,38 @@ mod tests {
             .map(|(name, _)| fs::read_to_string(dir.join(name)).unwrap())
             .collect();
         assert_eq!(first, second);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shipped_rule_scripts_are_left_read_only_and_can_still_be_refreshed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir("read-only-rules");
+        write_rule_scripts(&dir).unwrap();
+        let (name, shipped) = embedded::RULES[0];
+        let path = dir.join(name);
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o444);
+        assert!(
+            fs::write(&path, "fn check(cmd, cwd, input) { }").is_err(),
+            "an edit in place is refused"
+        );
+
+        // Someone forces an edit through anyway; the next init puts the
+        // shipped script back, read-only again.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&path, "fn check(cmd, cwd, input) { }").unwrap();
+        write_rule_scripts(&dir).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), shipped);
+        assert_eq!(mode(&path), 0o444);
+
+        // A personal rule beside them is not init's to touch.
+        let personal = dir.join("mine.rhai");
+        fs::write(&personal, "fn check(cmd, cwd, input) { }").unwrap();
+        fs::set_permissions(&personal, fs::Permissions::from_mode(0o644)).unwrap();
+        write_rule_scripts(&dir).unwrap();
+        assert_eq!(mode(&personal), 0o644);
         fs::remove_dir_all(&dir).ok();
     }
 

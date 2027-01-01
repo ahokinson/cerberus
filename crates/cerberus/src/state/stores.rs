@@ -223,6 +223,26 @@ pub fn violations(paths: &Paths, session_id: &str) -> Result<Vec<(String, u64)>>
     }))
 }
 
+/// Forgets a session's deny counts, which is what lifts its lockout.
+/// Returns how many denies were forgotten; zero for an unseen session, and
+/// never creates the database.
+pub fn clear_violations(paths: &Paths, session_id: &str) -> Result<u64> {
+    let cleared: u64 = violations(paths, session_id)?.iter().map(|(_, n)| n).sum();
+    if cleared == 0 {
+        return Ok(0);
+    }
+    block_on(retrying(|| async {
+        let conn = open(paths).await?;
+        conn.execute(
+            "DELETE FROM violations WHERE session_id = ?1",
+            (session_id,),
+        )
+        .await?;
+        Ok(())
+    }))?;
+    Ok(cleared)
+}
+
 /// Every stored deny/ask, oldest first. No database yet means no decisions,
 /// not an error, so reading never creates the file.
 pub fn decisions(paths: &Paths) -> Result<Vec<AuditRecord>> {

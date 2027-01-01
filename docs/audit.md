@@ -19,7 +19,10 @@ decision record:
   however busy the machine is.
 
 Rows and counters older than 90 days are deleted on the next write. A call
-stopped by the degraded-state gate is not recorded.
+the guard itself stops (the degraded-state gate, or a locked session) is a
+row too, with `gate` where a head's name would be. What is stored is each
+rule's own reason; the closing every deny carries for the agent ("do not
+retry…") is added when it is printed and is not in the record.
 
 ```sh
 cerberus audit tail -n 20

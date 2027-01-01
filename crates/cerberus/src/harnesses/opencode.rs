@@ -23,6 +23,10 @@ fn write_opencode_plugin(dir: &Path) -> io::Result<()> {
 pub struct Opencode;
 
 impl HarnessInstaller for Opencode {
+    fn name(&self) -> &'static str {
+        "opencode"
+    }
+
     fn detected(&self, _paths: &Paths) -> bool {
         command_exists("opencode")
     }
@@ -50,13 +54,13 @@ impl HarnessInstaller for Opencode {
         }
     }
 
-    fn check(&self, paths: &Paths) -> Check {
-        plugin_check(
+    fn checks(&self, paths: &Paths, _cwd: &Path) -> Vec<Check> {
+        vec![plugin_check(
             "plugin.opencode",
             "opencode plugin",
             self.expected(paths),
             &paths.opencode_plugin_dir().join("cerberus-guard.ts"),
-        )
+        )]
     }
 }
 

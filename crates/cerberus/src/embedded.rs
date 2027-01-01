@@ -4,6 +4,10 @@
 /// installed binary may run from anywhere).
 pub const RULES: &[(&str, &str)] = &[
     (
+        "agent-boundaries.rhai",
+        include_str!("../rules/agent-boundaries.rhai"),
+    ),
+    (
         "environment-awareness.rhai",
         include_str!("../rules/environment-awareness.rhai"),
     ),

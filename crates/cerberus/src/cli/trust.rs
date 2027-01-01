@@ -1,7 +1,7 @@
 use crate::config::Paths;
 use crate::repos::{self, Outcome, Pending};
 use crate::sources::ContentCheck;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, Write};
 
 /// `cerberus trust`: approve the `.cerberus/` of the repo the shell is in,
 /// or withdraw the approval if the directory is gone.
@@ -12,7 +12,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 /// shell has no terminal, which is what actually keeps it from approving its
 /// own rules.
 pub fn run(paths: &Paths) -> i32 {
-    if !at_a_terminal() {
+    if !super::at_a_terminal() {
         eprintln!(
             "cerberus trust needs a terminal: it shows what it is about to approve and asks. \
              Run it yourself in the repo."
@@ -94,12 +94,6 @@ pub fn run(paths: &Paths) -> i32 {
             1
         }
     }
-}
-
-/// No build, debug or release, has a way to claim a terminal it does not have;
-/// the tests drive `trust` through a real pseudo-terminal instead.
-fn at_a_terminal() -> bool {
-    io::stdin().is_terminal() && io::stdout().is_terminal()
 }
 
 fn confirm(question: &str) -> bool {

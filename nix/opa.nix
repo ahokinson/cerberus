@@ -5,20 +5,20 @@
 { lib, stdenvNoCC, fetchurl }:
 
 let
-  version = "1.19.1";
+  version = "1.23.3";
 
   targets = {
     aarch64-darwin = {
       asset = "opa_darwin_arm64_static";
-      hash = "sha256-gFzj8zYVQVC+9zuvotq4gGYxhRvMx8rpW+9G/6vfj8M=";
+      hash = "sha256-Jbs5AHYAQIjCH1+Oz5n/dfPXUQogghcwHY0Am8fThPE=";
     };
     x86_64-linux = {
       asset = "opa_linux_amd64_static";
-      hash = "sha256-yfmFzg00X1SEAGreLGle2ePzCOREETnkZpXFwYKsCDk=";
+      hash = "sha256-658V+jHc72SwvsrnU9vT4n7G/nZBdIYU1Op5A69QvRw=";
     };
     aarch64-linux = {
       asset = "opa_linux_arm64_static";
-      hash = "sha256-Gdy1GG/TlMMgI5GMU+qs2lX4NauwXhPg+adm3RQpSU8=";
+      hash = "sha256-dOvMh3lnAl7vv2CUNq5iBHDdtqUEVH1Xe3F8VhD8hcU=";
     };
   };
 

@@ -1,8 +1,7 @@
 use super::stores::{self, AllowCount};
 use crate::config;
 use crate::config::Paths;
-use crate::domain::Head;
-use crate::domain::{bash_command, permission_decision, permission_reason, str_field, tool_name};
+use crate::domain::{permission_decision, permission_reason, shell_command, str_field, tool_name};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,7 +56,7 @@ const SUBCOMMAND_PROGRAMS: &[&str] = &[
 /// Arguments, paths and leading `VAR=value` assignments are dropped, which is
 /// what makes a shape safe to keep for an allow.
 pub fn shape(input: &Value) -> Option<String> {
-    let Some(command) = bash_command(input) else {
+    let Some(command) = shell_command(input) else {
         return tool_name(input).map(String::from);
     };
     let mut words = command
@@ -89,13 +88,14 @@ pub fn now_secs() -> u64 {
 /// write must never affect a guard decision, same contract as
 /// `violations::record`.
 ///
-/// `harness` can currently only distinguish Cursor from everything else:
-/// Claude Code, Codex, Hermes, and opencode all produce byte-identical hook
-/// JSON today with no harness-identifying field of their own. A team running
-/// a mixed toolset can't yet tell those four apart from the log alone; a
-/// real fix needs each harness template to set an identifying env var
-/// before invoking `cerberus guard`.
-pub fn record(paths: &Paths, head: Head, input: &Value, output: &str, is_cursor: bool) {
+/// `harness` is the name `harnesses::Harness` read off the event. It tells
+/// Cursor and Codex apart from the rest; Claude Code, Hermes and opencode
+/// send the same shape with no field of their own, so all three are
+/// recorded as `claude`.
+///
+/// `head` is the head's name, or `violations::GATE` for a call the guard
+/// itself stopped.
+pub fn record(paths: &Paths, head: &str, input: &Value, output: &str, harness: &str) {
     if !config::audit_enabled(paths) {
         return;
     }
@@ -103,13 +103,13 @@ pub fn record(paths: &Paths, head: Head, input: &Value, output: &str, is_cursor:
     let record = AuditRecord {
         ts: now_secs(),
         session_id: str_field(input, "session_id").map(String::from),
-        head: head.name().to_string(),
+        head: head.to_string(),
         tool_name: tool_name(input).map(String::from),
         decision: permission_decision(output).unwrap_or_default(),
         rule: reason.as_deref().and_then(rule_id),
         reason,
         tool_input: input.get("tool_input").cloned().unwrap_or(Value::Null),
-        harness: if is_cursor { "cursor" } else { "claude" }.to_string(),
+        harness: harness.to_string(),
         cwd: str_field(input, "cwd").map(String::from),
         shape: shape(input),
     };
@@ -498,6 +498,7 @@ pub fn write_export(text: &str, out: Option<&Path>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::Head;
     use serde_json::json;
 
     fn scratch_paths(name: &str) -> Paths {
@@ -541,7 +542,7 @@ mod tests {
         let paths = scratch_paths("disabled");
         let input = json!({"session_id": "s1", "tool_name": "Bash"});
         let output = r#"{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"nope"}}"#;
-        record(&paths, Head::Risk, &input, output, false);
+        record(&paths, Head::Risk.name(), &input, output, "claude");
         assert!(read_records(&paths).unwrap().is_empty());
         assert!(!paths.database_file().exists());
     }
@@ -558,7 +559,7 @@ mod tests {
             "tool_input": {"command": "rm -rf /"},
         });
         let output = r#"{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"Blocked (SANDBOX-001): danger"}}"#;
-        record(&paths, Head::Risk, &input, output, false);
+        record(&paths, Head::Risk.name(), &input, output, "claude");
 
         let records = read_records(&paths).unwrap();
         assert_eq!(records.len(), 1);
@@ -672,7 +673,7 @@ mod tests {
         let paths = enabled_paths("deny-rule");
         let input = json!({"tool_name": "Bash", "tool_input": {"command": "rm -rf build"}});
         let output = r#"{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"Blocked (SANDBOX-001): danger"}}"#;
-        record(&paths, Head::Judgement, &input, output, false);
+        record(&paths, Head::Judgement.name(), &input, output, "claude");
         let r = &read_records(&paths).unwrap()[0];
         assert_eq!(r.rule.as_deref(), Some("SANDBOX-001"));
         assert_eq!(r.tool_input["command"], "rm -rf build");

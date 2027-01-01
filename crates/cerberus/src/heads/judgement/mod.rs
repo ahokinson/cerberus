@@ -6,7 +6,8 @@ pub mod tool;
 
 use crate::config;
 use crate::config::Paths;
-use crate::domain::{bash_command, pretooluse_deny};
+use crate::domain::{pretooluse_deny, shell_command};
+use crate::ports::Verdict;
 use crate::repos;
 use serde_json::Value;
 use std::path::Path;
@@ -29,32 +30,44 @@ use std::path::Path;
 /// is the last layer, read from its approved snapshot (`crate::repos`).
 ///
 /// This is the only head that runs on every tool `guard` is wired for, so
-/// `cmd` is `""` rather than absent for a non-Bash call: a script reaches
+/// `cmd` is `""` rather than absent for a call that runs no shell command:
+/// a script reaches
 /// the tool it's actually looking at through `input.tool_name` and
 /// `tool_paths(input)`. Bailing out here on a missing command (as this used
 /// to) would silently no-op every rule on every `Write`, `Edit`, and
 /// `WebFetch`.
-pub fn evaluate(paths: &Paths, input: &Value, cwd: &Path) -> Option<String> {
-    let cmd = bash_command(input).unwrap_or("");
+///
+/// The layers are walked in order and the first one with something to say
+/// ends the walk: a deny responds, and a script that could not be evaluated
+/// is `Broken`, naming the script and the layer's directory.
+pub fn evaluate(paths: &Paths, input: &Value, cwd: &Path) -> Verdict {
+    let cmd = shell_command(input).unwrap_or("");
 
-    let reason = engine::evaluate(&paths.rule_scripts_dir(), cmd, cwd, input)
-        .or_else(|| {
-            config::sources(paths)
-                .iter()
-                .find_map(|s| engine::evaluate(&paths.source_rules_dir(&s.name), cmd, cwd, input))
-        })
-        .or_else(|| {
-            // Last, and only from the snapshot a human approved with
-            // `cerberus trust`: never the repo's live `.cerberus/`.
-            // Every approved repo the call touches, not only the one the
-            // shell is in; see `repos::approved_for`.
-            repos::approved_for(paths, cwd, input)
-                .iter()
-                .find_map(|repo| {
-                    engine::evaluate(&paths.repo_judgements_dir(&repo.id), cmd, cwd, input)
-                })
-        })?;
-    Some(pretooluse_deny(&reason))
+    let mut layers = vec![paths.rule_scripts_dir()];
+    layers.extend(
+        config::sources(paths)
+            .iter()
+            .map(|source| paths.source_rules_dir(&source.name)),
+    );
+    // Last, and only from the snapshot a human approved with `cerberus
+    // trust`: never the repo's live `.cerberus/`. Every approved repo the
+    // call touches, not only the one the shell is in; see
+    // `repos::approved_for`.
+    layers.extend(
+        repos::approved_for(paths, cwd, input)
+            .iter()
+            .map(|repo| paths.repo_judgements_dir(&repo.id)),
+    );
+
+    let guard = paths.guard_paths();
+    for dir in layers {
+        match engine::evaluate(&guard, &dir, cmd, cwd, input) {
+            Ok(Some(reason)) => return Verdict::Respond(pretooluse_deny(&reason)),
+            Ok(None) => {}
+            Err(why) => return Verdict::Broken(format!("{why}, in {}", dir.display())),
+        }
+    }
+    Verdict::Allow
 }
 
 #[cfg(test)]
@@ -106,11 +119,19 @@ mod tests {
         json!({"tool_input": {"command": "irrelevant"}})
     }
 
+    /// The hook output a deny responded with.
+    fn response(verdict: Verdict) -> String {
+        match verdict {
+            Verdict::Respond(out) => out,
+            other => panic!("expected a deny, got {other:?}"),
+        }
+    }
+
     #[test]
     fn allows_when_no_rules_and_no_sources_configured() {
         let paths = scratch_paths("none");
         let cwd = PathBuf::from("/tmp");
-        assert_eq!(evaluate(&paths, &input(), &cwd), None);
+        assert_eq!(evaluate(&paths, &input(), &cwd), Verdict::Allow);
     }
 
     #[test]
@@ -120,7 +141,7 @@ mod tests {
         add_source(&paths, "team");
 
         let cwd = PathBuf::from("/tmp");
-        let result = evaluate(&paths, &input(), &cwd).expect("source rule should deny");
+        let result = response(evaluate(&paths, &input(), &cwd));
         assert!(result.contains("denied by source"));
     }
 
@@ -132,7 +153,7 @@ mod tests {
         add_source(&paths, "team");
 
         let cwd = PathBuf::from("/tmp");
-        let result = evaluate(&paths, &input(), &cwd).unwrap();
+        let result = response(evaluate(&paths, &input(), &cwd));
         assert!(result.contains("denied by top level"));
         assert!(!result.contains("denied by source"));
     }
@@ -145,6 +166,22 @@ mod tests {
         write_denying_rule(&paths.source_rules_dir("stray"), "should never fire");
 
         let cwd = PathBuf::from("/tmp");
-        assert_eq!(evaluate(&paths, &input(), &cwd), None);
+        assert_eq!(evaluate(&paths, &input(), &cwd), Verdict::Allow);
+    }
+
+    #[test]
+    fn a_script_that_cannot_run_is_broken_and_names_its_layer() {
+        let paths = scratch_paths("broken-source");
+        let dir = paths.source_rules_dir("team");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("typo.rhai"), "fn check(cmd, cwd, input) { ((( ").unwrap();
+        add_source(&paths, "team");
+
+        let cwd = PathBuf::from("/tmp");
+        let Verdict::Broken(why) = evaluate(&paths, &input(), &cwd) else {
+            panic!("a source script that does not compile must not read as an allow");
+        };
+        assert!(why.contains("typo.rhai does not compile"), "{why}");
+        assert!(why.ends_with(&format!(", in {}", dir.display())), "{why}");
     }
 }

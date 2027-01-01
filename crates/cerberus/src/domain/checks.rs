@@ -3,8 +3,14 @@ use super::Head;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Ok,
-    /// Degrades the guard: collected by [`problems_of`] into the sentinel.
+    /// Degrades the guard: collected by `problems_of` into the health record.
     Fail,
+    /// The guard enforces, but there is a way past it that only a person
+    /// watching would catch: a harness that may not be calling it, a sandbox
+    /// that is off. Never degrades, since a guard that isn't called can't
+    /// deny anything either. `doctor` shows it as a warning; `doctor
+    /// --unattended` shows it as a failure and exits non-zero on it.
+    Exposed,
     /// Worth knowing, never degrades. Only `doctor` produces these.
     Warn,
     /// Not probed: the head is off, or a prerequisite already failed.
@@ -12,7 +18,7 @@ pub enum Status {
 }
 
 /// One probe's outcome. For a `Fail`, `summary` is the exact problem text
-/// that goes into the sentinel; for the rest it's a short description.
+/// that goes into the health record; for the rest it's a short description.
 #[derive(Clone, Debug)]
 pub struct Check {
     pub head: Option<Head>,
@@ -46,6 +52,11 @@ impl Check {
 
     pub fn warn(head: Option<Head>, id: &'static str, summary: impl Into<String>) -> Self {
         Self::new(head, id, Status::Warn, summary)
+    }
+
+    /// A way past the guard. See [`Status::Exposed`].
+    pub fn exposed(id: &'static str, summary: impl Into<String>) -> Self {
+        Self::new(None, id, Status::Exposed, summary)
     }
 
     pub(crate) fn skip(head: Head, id: &'static str, why: impl Into<String>) -> Self {

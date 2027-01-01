@@ -13,44 +13,84 @@ writes it out to the right runtime location for that head.
 a string. The canonical scripts live in this repo's [`rules/`](../crates/cerberus/rules/)
 directory.
 
-Four ship with cerberus. Every one of them runs through `judgement`, since
+Five ship with cerberus. Every one of them runs through `judgement`, since
 that's the only head that can see live process, git, and settings state, but
 they serve different purposes. Each carries its purpose as a comment at the
 top of its file:
 
 - **git-safety** *(general risk avoidance)*. Protects against irreversible
   loss of work: branch switches or discards with uncommitted changes,
-  force-pushing over remote commits your local history doesn't have,
   force-deleting a branch with unmerged commits, rebasing or amending
   history already pushed upstream, and `git clean -f` actually removing
-  files (it stays quiet on a no-op clean).
+  files (it stays quiet on a no-op clean). And it blocks the two pushes
+  that change what everyone else has, with no carve-out:
+  - CONTEXT-008: a push to the remote's default branch, however the
+    destination is spelled (`main`, `HEAD:main`, a bare `git push` while on
+    it, `--all`). The default branch is what the clone recorded for that
+    remote; a clone with no record falls back to `main` and `master`.
+  - CONTEXT-009: any force push: `-f`, `--force`, `--force-with-lease`,
+    `--force-if-includes`, or a `+refspec`.
+
+  Pushing a branch of your own and opening a pull request is untouched.
 - **environment-awareness** *(contextual bad decisions)*. Blocks
   `kubectl delete` or `terraform destroy`/`apply` while the active context
   or workspace name looks like production.
-- **release-hygiene** *(governance policy)*. Blocks `npm publish` and
-  `cargo publish` when the working tree has uncommitted changes, so what
-  ships always matches a real commit.
+- **release-hygiene** *(governance policy)*. Blocks the calls that ship
+  work and cannot be taken back: publishing a package with `npm`, `pnpm`,
+  `yarn`, `bun` or `cargo` (RELEASE-002; a `--dry-run` is allowed), and `gh
+  pr merge` and `gh release create` (RELEASE-003). An agent does everything
+  up to that step; a person takes it.
 - **sandbox-integrity** *(governance policy)*. Blocks the agent from
-  weakening its own sandbox three ways: setting the Bash tool's
-  `dangerouslyDisableSandbox` flag (SANDBOX-001), running a shell command
-  that edits the `sandbox` config in a Claude `settings.json` (SANDBOX-002),
-  or pointing a file-writing tool at a Claude `settings.json` at all
-  (SANDBOX-003). That last one is unconditional — a `Write` replaces the
-  whole file, so the dangerous edit is exactly the one that deletes the
-  sandbox block and never mentions it. Those decisions belong to a human.
-  SANDBOX-001 and SANDBOX-003 double as `health`'s canaries for the
-  judgement head.
+  weakening its own sandbox or its own guard:
+  - SANDBOX-001: setting the Bash tool's `dangerouslyDisableSandbox` flag.
+  - SANDBOX-002: a shell command that writes one of the guard's own files.
+    Those are a harness's hook and settings files (a Claude
+    `settings.json`, Codex's `hooks.json` and `config.toml`, Cursor's
+    `hooks.json`, in the home directory or in a project) and cerberus's own
+    rules, policies, config and state. Only a plain read of one (`cat`,
+    `grep`, `ls`, `jq`, …) goes through; `rm`, `mv`, `chmod`, `sed -i`, a
+    redirect, and an interpreter handed a script that names one do not.
+  - SANDBOX-003: the same write made with a tool. Any tool that names one
+    of those files is denied unless it only reads, so an MCP file tool
+    nobody listed is covered.
+  - SANDBOX-004: the cerberus commands that change what is enforced:
+    `trust`, `unlock`, `source add`, `source remove`, `source sync --yes`.
+    A best-effort early deny; each of them also refuses without a terminal.
+
+  Which files are the guard's is decided from the path a word resolves to,
+  not from how it is spelled, so `~`, `..` and a symlink are followed and a
+  checkout with a directory named `cerberus/rules/` is left alone. Those
+  decisions belong to a human. SANDBOX-001 and SANDBOX-003 double as
+  `health`'s canaries for the judgement head.
+- **agent-boundaries** *(governance policy)*. Keeps an agent from starting
+  another one the guard does not see:
+  - AGENT-001: a shell command that starts Claude Code or Codex with its
+    hooks or sandbox switched off on the command line (`claude --bare`,
+    `--safe-mode`, `--settings`, `--setting-sources`; `codex --disable
+    hooks`, `-c features.hooks=false`, `--ignore-user-config`,
+    `--dangerously-bypass-approvals-and-sandbox`, a `danger-full-access`
+    sandbox). Starting either one the ordinary way is allowed: that agent
+    is guarded like this one.
+  - AGENT-002: a `RemoteTrigger` call that creates, changes or runs a cloud
+    scheduled task. A cloud run loads none of the machine's hooks. Listing
+    tasks and reading their runs is allowed.
 
 To add a personal rule, drop a `.rhai` file into the runtime rules
 directory. Nothing needs rebuilding, and re-running `init` leaves it alone,
-since `init` only ever writes the four shipped filenames. See
+since `init` only ever writes the five shipped filenames. See
 [CONTRIBUTING.md](../CONTRIBUTING.md) for the native function API available to
 scripts: git state, kubectl/terraform context, tokenizing.
 
 ## policy
 
-`policy` hands cupcake the hook payload verbatim, evaluated against a store
-cerberus owns outright at
+`policy` hands cupcake the hook event with one addition: under a `cerberus`
+key, which of the paths the call names are the guard's own files (see
+CERB-POL-004). A Rego policy cannot resolve a path, so cerberus does it
+first. It also completes the envelope. cupcake refuses an event whose
+`session_id`, `transcript_path` or `cwd` is not a string, and Cursor, Hermes
+and opencode have no transcript path to send, so cerberus fills those in
+(empty, or the directory the call is judged in) where a harness left them
+out. The event is evaluated against a store cerberus owns outright at
 `${XDG_CONFIG_HOME:-$HOME/.config}/cerberus/cupcake/`, passed to
 `cupcake eval` via `--global-config`. cerberus's own policies live in its
 `policies/claude/cerberus/` directory there. The canonical `.rego` files
@@ -86,13 +126,21 @@ never sees live git/process/settings state, so anything needing that stays
   `.circleci/config.yml`) or a git hook — the same trust-boundary shape as
   SANDBOX-003, applied to CI instead of Claude's own settings.
 - **CERB-POL-004 guard-self-protection**. Denies a file-writing tool
-  pointed at cerberus's, tirith's, or cupcake's own runtime configuration.
+  pointed at one of the guard's own files: cerberus's rules, policies,
+  config and state, its plugins, and any harness's hook or settings file,
+  in the home directory or in a project. It goes by the paths cerberus
+  resolved, not by how a path is spelled, so `rules/../config.toml` and a
+  path through a symlink are caught, and a checkout that merely has a
+  directory named `cerberus/rules/` is not.
   This is `health`'s canary for the policy head's global-store content.
 
 ## risk
 
-`risk` scans Bash command strings via tirith, which ships its own
-extensive built-in detections that already apply with zero configuration.
+`risk` scans shell command strings via tirith: a `Bash` call, and a
+`Monitor` call, which runs one too. tirith ships its own extensive built-in
+detections that already apply with zero configuration. cerberus runs it
+with every `TIRITH_*` variable removed from its environment but the one it
+sets, so nothing inherited can tell tirith to fail open.
 cerberus adds an overlay on top of those, applied via `TIRITH_POLICY_ROOT` in
 **every** repo. A repo's own `.tirith/policy.yaml` is never read: cerberus
 owns what the risk head enforces, the same way it owns the cupcake store, so
@@ -120,9 +168,9 @@ rather than fatal, so cerberus's own rules keep enforcing regardless.
 
 ## Verifying an injected rule actually fires
 
-The tiering trap below applies to **every** layer, not just cerberus's own,
-and it is the thing most likely to bite you: a rule can validate cleanly,
-install correctly, and still never run. A rule may therefore declare
+This applies to **every** layer, not just cerberus's own, and it is the
+thing most likely to bite you: a rule can validate cleanly, install
+correctly, and still never run. A rule may therefore declare
 `examples_bad:` — commands it is supposed to catch — and `cerberus source
 add`/`sync` runs each through the real `tirith check` against the real
 composed policy, warning about any rule that never fires:
@@ -136,27 +184,49 @@ Rules that declare no examples aren't reported — cerberus has no way to
 guess a command that ought to trip them — so declaring one is the difference
 between a rule you've checked and a rule you're hoping about.
 
-Only one custom rule ships in cerberus's base, not several — a hard-won
-constraint, not a
-choice. `tirith check` (what `risk` actually calls) only evaluates
-`custom_rules` once tirith's own built-in tier-1 detections have already
-escalated analysis past tier 1; a pattern with no overlap in tirith's own
-~150 built-in categories (an early draft targeted nested
-`--dangerously-skip-permissions` sessions and `git --no-verify`) never gets
-evaluated in production at all, even though `tirith rule test` reports it
-firing — that command tests a named rule directly, bypassing tirith's own
-tiering entirely, and is not equivalent to what `guard` actually runs.
-Verify any future addition here against real `tirith check` output, not
-just `tirith rule test`; see [CONTRIBUTING.md](../CONTRIBUTING.md).
+Only one custom rule ships in cerberus's base, not several. That began as a
+hard-won constraint, not a choice. Under tirith 0.3, `tirith check` (what
+`risk` actually calls) only evaluates `custom_rules` once tirith's own
+built-in tier-1 detections have already escalated analysis past tier 1; a
+pattern with no overlap in tirith's own built-in categories (an early draft
+targeted nested `--dangerously-skip-permissions` sessions and `git
+--no-verify`) never gets evaluated in production at all, even though `tirith
+rule test` reports it firing — that command tests a named rule directly,
+bypassing tirith's own tiering entirely, and is not equivalent to what
+`guard` actually runs.
+
+tirith 0.5.5, the version cerberus pins, no longer has that trap: with any
+custom rule in the policy every command is analysed through tier 3, and a
+rule fires whenever its pattern matches. A machine may still run an older
+tirith, and a rule can fail to fire for plainer reasons (a pattern that
+does not match its own examples, a severity that only warns), so verify any
+addition against real `tirith check` output, not just `tirith rule test`;
+see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 - **cerberus-guard-self-tamper**. Removing cerberus's, tirith's, or
-  cupcake's own configuration, or uninstalling their binaries. Survives
-  specifically because `rm -rf`/`*-uninstall` commands already trip one of
-  tirith's own built-in categories, escalating analysis regardless of
-  severity/paranoia filtering. Tirith-side counterpart to CERB-POL-004 —
-  this is `health`'s canary for the risk head's overlay content.
+  cupcake's own configuration, or uninstalling their binaries. It was
+  chosen to survive tirith 0.3's tiering: `rm -rf`/`*-uninstall` commands
+  already trip one of tirith's own built-in categories. Tirith-side
+  counterpart to CERB-POL-004 — this is `health`'s canary for the risk
+  head's overlay content.
+
+What `risk` takes from tirith is its exit code, corroborated by the verdict
+in its JSON. A block (exit 1) is a deny. A warning (exit 2) is let through,
+unless tirith's policy wants it acknowledged (`requires_approval`, which
+`strict_warn` and approval rules set), in which case it is put to a person.
+Exit 2 with no verdict printed is what tirith does with a command line it
+cannot parse, and that, like any other exit code, is a head that could not
+evaluate: the call is denied. `tirith check` runs with `--no-daemon`, so a
+verdict never depends on a tirith daemon that happens to be running.
+
+## Counts, and the lockout
 
 Per-session deny counts are kept in cerberus's state database whether or not
 auditing is on (a count holds no command text). Read them with
 `cerberus violations <session_id>`, which prints `risk=`, `policy=` and
-`judgement=` lines, for a statusline or script to use.
+`judgement=` lines, then `gate=` for the calls the guard itself stopped
+(while degraded, or while the session was locked), for a statusline or
+script to use.
+
+Once the three heads' counts add up to `[guard] max_denies` (20 by
+default), the session is locked: see [Configuration](configuration.md).

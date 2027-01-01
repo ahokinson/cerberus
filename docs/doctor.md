@@ -9,7 +9,7 @@ message says the same.
 
 ```sh
 $ cerberus doctor
-sentinel: PRESENT (set 4m ago)
+health record: DEGRADED (checked 4m ago)
   recorded: policy (governance policy): opa (cupcake's Rego engine) not on PATH
 
 ok   risk.tirith              tirith on PATH
@@ -20,7 +20,7 @@ ok   policy.cupcake           cupcake on PATH
 skip policy.canary            opa, cupcake or its project missing
 ...
 
-Still degraded (1 problem); sentinel kept, reason refreshed. Fix the above, then run `cerberus doctor` again.
+Still degraded (1 problem); the health record says so. Fix the above, then run `cerberus doctor` again.
 ```
 
 ## What it does
@@ -37,14 +37,19 @@ one of:
 | `warn` | Worth fixing, but not why the guard is degraded. |
 | `skip` | Not probed: the head is disabled, or a prerequisite failed. |
 
-It then hands the result to the same code SessionStart uses to write or clear
-the degraded sentinel. If every probe passed, the sentinel is cleared and
-`doctor` says so; start a new session. If anything failed, the sentinel is
-rewritten with the fresh reason and `doctor` exits `1`.
+It then stores the result as the health record, the same record `gate` goes
+by. The record says healthy only when every probe passed, and the gate lets
+the next tool call through without a restart. If anything failed, the record
+lists what, and `doctor` exits `1`.
 
-There is no flag to clear the sentinel without the checks passing. A way to
-do that would be a way to turn off the guard, which
+There is no flag that makes the record say healthy without the checks
+passing. A way to do that would be a way to turn off the guard, which
 [SECURITY.md](../SECURITY.md) treats as a vulnerability.
+
+You rarely need `doctor` to clear a degraded guard. The gate runs the same
+checks itself once its record is ten minutes old or the guard's files have
+changed, so a repaired guard lifts its own block. `doctor` is for finding
+out what to repair.
 
 ## Checks
 
@@ -58,19 +63,42 @@ do that would be a way to turn off the guard, which
 | `policy.store` | policy | cerberus's own cupcake store exists |
 | `policy.self_protection` | policy | cerberus's shipped policies block a write to the rule scripts |
 | `judgement.rules` | judgement | rule scripts exist and still block both sandbox-weakening canaries |
+| `judgement.compile` | judgement | every rule script compiles, in every layer |
 
 Checks for a head that's disabled in `config.toml` don't run.
 
-`doctor` also reports things `health` can't see, because `health` only runs
-once the hooks are already wired. These are always `warn`, never `FAIL`:
+`doctor` also reports things the health checks can't see, because those
+only run once the guard is being called. None of these degrades the guard:
 
-| Id | Warns when |
+| Id | Reports |
 | --- | --- |
 | `config` | `config.toml` doesn't parse. Defaults apply meanwhile, so every head stays enabled. |
-| `hooks.claude`, `hooks.codex`, `hooks.cursor` | the guard or health hook is missing from that harness's hooks file |
+| `hooks.claude`, `hooks.codex` | the guard hook is missing from that harness's hooks file, names only some tools, or does not block when the hook fails; or a setting in any layer switches hooks off. Read the way the harness reads them: the system layer, the user's file, and the project files in and above the directory you ran it in. |
+| `hooks.cursor` | the guard hook is missing from either event cerberus wires |
 | `plugin.hermes`, `plugin.opencode` | the plugin is missing, for a harness that's installed |
+| `seen.claude`, `seen.codex`, `seen.cursor` | the harness has not called the guard since cerberus first saw its hooks as they read now. On Codex that is what a hook nobody has trusted looks like. To clear it, make one tool call in the harness and run `doctor` again. |
 | `repo.cerberus` | the repo you ran it in has a `.cerberus/` that isn't approved, or has changed since it was (the approved copy still enforces). Reported `ok` when approved and current. See [repo-local rules](repos.md). |
 | `repo.native` | the repo has its own `.tirith/policy.yaml` or `.cupcake/`, which cerberus deliberately doesn't read |
+
+A guard that is wired wrong, or not called, is not degraded: it has nothing
+to deny. So plain `doctor` shows those as `warn` and still exits `0`.
+
+## `--unattended`
+
+`cerberus doctor --unattended` asks the second question: is it safe to
+leave an agent running with nobody watching? The wiring and `seen` checks
+above become `FAIL`, along with a sandbox that is off and a working
+directory that holds the guard's own files, and any one of them exits `1`.
+It is meant as a preflight:
+
+```sh
+cerberus doctor --unattended=claude && claude …
+```
+
+`--unattended=<harness>` answers for one harness (`claude`, `codex`,
+`cursor`, `hermes`, `opencode`); another harness's problems stay warnings.
+Without a name it answers for every harness in use. See [Running
+unattended](unattended.md) for each check and its fix.
 
 ## JSON
 
@@ -80,10 +108,16 @@ same exit code:
 ```json
 {
   "healthy": false,
-  "sentinel_before": { "reason": "...", "age_seconds": 240 },
+  "before": { "healthy": false, "problems": ["..."], "age_seconds": 240 },
+  "unattended": null,
   "checks": [
     { "id": "policy.opa", "head": "policy", "status": "fail",
       "summary": "...", "detail": null, "fix": "install opa, ..." }
   ]
 }
 ```
+
+`before` is the health record `doctor` found, `null` when there was none.
+`unattended` is `null` unless `--unattended` was given, and then
+`{ "safe": false, "exposures": ["..."] }`. `healthy` is about the guard
+alone: a guard can be healthy and not safe to leave.

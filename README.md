@@ -8,8 +8,9 @@
 
 A guard for AI agent tool calls, with three heads.
 
-cerberus is a Rust CLI that judges every state-changing tool call before
-an agent executes it, regardless of which harness is asking. `cerberus
+cerberus is a Rust CLI that judges a tool call before an agent executes it,
+regardless of which harness is asking. Its hook fires on every tool; a call
+that only reads goes straight through, and for every other one `cerberus
 guard` runs a fail-closed `gate` and then up to three independent heads:
 
 | Head | Catches | How |
@@ -31,21 +32,27 @@ cerberus doctor    # confirms every head is actually enforcing
 It works with Claude Code, Codex CLI, Cursor, Hermes Agent and opencode. Each
 harness keeps its own hook mechanism; cerberus normalizes them at the edge.
 
-If a head's binary goes missing, the guard fails closed and says why in the
-next session. `cerberus doctor` diagnoses it and retests.
+A call the guard cannot judge is denied. If a head's binary goes missing,
+every guarded call is denied from the next one on, with the cause, until it
+is back. `cerberus doctor` diagnoses it and retests.
+
+It is built to be left alone with an agent: a `/loop` or a `/goal` that
+runs for hours with nobody watching. `cerberus doctor --unattended` is the
+preflight. See [Running unattended](docs/unattended.md).
 
 ## Docs
 
 - [Installing](docs/installing.md): requirements, what `cerberus init` does
 - [Harnesses](docs/harnesses.md): supported agents and which tools are guarded
 - [Usage](docs/usage.md): commands and the hook wiring
+- [Running unattended](docs/unattended.md): the preflight, system-level wiring, what stays open
 - [Configuration](docs/configuration.md): `config.toml`
 - [Heads and rules](docs/heads.md): the shipped rules, policies and tirith overlay
 - [Layered policy sources](docs/sources.md): team rule repos
 - [Repo-local rules](docs/repos.md): a repo's own `.cerberus/`, approved with `cerberus trust`
 - [Audit log](docs/audit.md): the optional local decision log
 - [Diagnosing a degraded guard](docs/doctor.md): `cerberus doctor`
-- [Design notes](docs/design.md): fail-open heads, fail-closed system
+- [Design notes](docs/design.md): why a call nobody judged is denied
 - [Development](docs/development.md): checks, coverage, fuzzing, CI
 
 ## Contributing
