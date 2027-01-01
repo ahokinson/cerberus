@@ -104,16 +104,21 @@ object map (e.g. `input.tool_input.dangerouslyDisableSandbox`); a missing
 key anywhere in that chain reads as `()` rather than erroring, so it's safe
 to check fields that are usually absent.
 
-`judgement` is the one head that runs on every tool `guard` is wired for,
-not just Bash, so **`cmd` is `""` on a non-Bash call** rather than absent.
+`judgement` runs on every tool call `guard` judges, not just Bash, so
+**`cmd` is `""` on a call that is not a shell command** rather than absent.
 Reach the tool you're actually looking at through `input.tool_name` and
 `tool_paths(input)`. A rule that opens with a cheap `cmd.contains(...)` gate
 goes inert on the other tools by construction, which is why the three
 command-oriented shipped rules needed no changes when the guard widened.
 
-`cmd` is only ever populated for the Bash tool, deliberately: an MCP tool
-may carry its own `tool_input.command` meaning something entirely non-shell,
-and handing that to `tokenize` would invent structure that was never there.
+`cmd` is only ever populated for a tool that runs a shell command (`Bash`,
+and `Monitor`), deliberately: an MCP tool may carry its own
+`tool_input.command` meaning something entirely non-shell, and handing that
+to `tokenize` would invent structure that was never there.
+
+A Codex file edit reaches a script as one `Write` or `Edit` event per file
+its patch names, each with an absolute `tool_input.file_path`, so a rule
+about a path needs no Codex branch.
 
 Fiddly parsing (tokenizing, walking git's global flags, classifying args)
 stays in Rust and is handed to scripts already structured, so a script only
@@ -126,7 +131,9 @@ ever has to express situational judgement. `crates/cerberus/src/heads/judgement/
 | `command_exists(name)` | `crate::process::command_exists` |
 | `tool_paths(input)` | `heads::judgement::tool::paths`, every filesystem path the call names, normalized across `file_path`/`notebook_path`/`path` so one rule covers Write, Edit, and NotebookEdit at once |
 | `tool_url(input)` | `heads::judgement::tool::url`, the WebFetch URL (empty string stands in for `None`) |
-| `git_is_inside_work_tree(cwd)`, `git_tree_dirty(cwd)`, `git_would_discard(cwd, pathspecs)`, `git_is_ancestor(cwd, a, b)`, `git_ref_exists(cwd, refname)`, `git_ref_exists_as_branch(cwd, name)`, `git_upstream_ref(cwd)`, `git_current_branch(cwd)`, `git_clean_dry_run(cwd, args)` | `heads::judgement::git`'s subprocess helpers (empty string stands in for `None`) |
+| `guard_paths_named(input, cwd)` | `heads::judgement::tool::guard_paths_named`, the paths the call names that are the guard's own files (`Paths::guard_paths`), as the call spelled them. Each is resolved from `cwd` first: `~`, `..`, a relative path and a symlink all reach the file they reach. Empty when it names none |
+| `guard_paths_written(cmd, cwd)` | `heads::judgement::shell::guard_paths_written`, the guard's own files a command line would write. It goes by the command's shape and errs toward calling it a write; only a plain read (`cat`, `grep`, `ls`, `jq`, …) of one is not. Empty when it writes none |
+| `git_is_inside_work_tree(cwd)`, `git_tree_dirty(cwd)`, `git_would_discard(cwd, pathspecs)`, `git_is_ancestor(cwd, a, b)`, `git_ref_exists(cwd, refname)`, `git_ref_exists_as_branch(cwd, name)`, `git_upstream_ref(cwd)`, `git_current_branch(cwd)`, `git_default_branch(cwd, remote)`, `git_clean_dry_run(cwd, args)` | `heads::judgement::git`'s subprocess helpers (empty string stands in for `None`). `git_default_branch` is what the clone recorded for that remote (`refs/remotes/<remote>/HEAD`) and never reaches the network |
 | `git_invocations(cmd)` | `heads::judgement::git::find_git_invocations`, pre-tokenizes and returns `[{subcommand, args, dir}]` so a script never has to walk git's global flags itself. `dir` is `-C`'s value or an earlier `cd` target (empty for neither) |
 | `resolve_dir(base, dir)` | turns an invocation's `dir` into the directory it really runs in; returns `base` unchanged when `dir` is empty |
 | `git_parse_checkout_args(args)` | `heads::judgement::git::parse_args`, pre-classifies `checkout`/`switch`/`restore` flags into `{creating, staged, worktree, dashdash, target, pathspecs}` |
@@ -134,10 +141,26 @@ ever has to express situational judgement. `crates/cerberus/src/heads/judgement/
 
 `rules/git-safety.rhai` is the fullest example.
 
-A script that fails to compile, or errors at runtime (missing `check`
-function, type mismatch), is skipped: fail-open per rule, the same contract
-every other head has. When `judgement` is enabled, `health` additionally
-checks that the rules directory exists and isn't empty, and runs
+**A script that cannot be evaluated denies the call.** One that fails to
+compile, raises at runtime (a missing `check` function, a type mismatch, a
+division by zero), or runs out of its operation budget has not allowed
+anything, so the call it was judging is denied, with the script named. That
+is the same contract every head has, and it means a bug in a rule stops the
+agent until the rule is fixed. Two things follow for an author:
+
+- A probe raises when it could not get an answer. `git_tree_dirty(cwd)`
+  used to say `false` when `git status` failed, and the rule then allowed.
+  Now the script stops there. Gate a probe on what makes it meaningful
+  (`command_exists("git")`, `git_is_inside_work_tree(dir)`), the way
+  `git-safety.rhai` does.
+- Keep functions shallow. Rhai limits how deeply expressions and blocks may
+  nest inside a function, and the limit is lower in a debug build, which is
+  what the tests run. A `for` inside an `if` inside a `for` is near it.
+  Split the inner part into a function of its own; the
+  `shipped_rule_scripts_compile` test names a script that is over it.
+
+When `judgement` is enabled, `health` additionally checks that the rules
+directory exists and isn't empty, that every script in it compiles, and runs
 `sandbox-integrity.rhai` as a canary twice: once with a synthetic
 `dangerouslyDisableSandbox: true` event (SANDBOX-001) and once with a
 synthetic `Write` to a Claude `settings.json` (SANDBOX-003). Both must come
@@ -173,9 +196,13 @@ as the rule scripts.
 
 ### What belongs here
 
-cupcake gets the hook payload verbatim, with no access to live git/process
-state — that's what `judgement` is for. A policy rule must be decidable
-from the payload alone: `tool_name`, `tool_input`, `cwd`, and so on. If your
+cupcake gets the hook event, with no access to live git/process state —
+that's what `judgement` is for. cerberus adds one thing to it that Rego
+cannot work out for itself: `input.cerberus.guard_paths`, the paths the
+call names that are the guard's own files, already resolved
+(`guard-self-protection.rego` is the policy that reads it). A policy rule
+must be decidable from that event alone: `tool_name`, `tool_input`, `cwd`,
+and so on. If your
 check needs to shell out or read live state, it belongs in `judgement`
 instead, even if it reads like a fixed governance invariant (see
 `rules/sandbox-integrity.rhai` and `rules/release-hygiene.rhai` for

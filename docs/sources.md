@@ -45,6 +45,12 @@ commit log and a diffstat first.
 Remote content that executes against every guarded tool call should never
 change on a machine without a human asking for it.
 
+That human has to be at a terminal. `source add`, `source remove` and
+`source sync --yes` refuse unless both stdin and stdout are one, the same
+gate [`cerberus trust`](repos.md) has: an agent could otherwise drop a
+team's rules with `cerberus source remove team`. `source list` and a `sync`
+without `--yes` only read, and anyone may run them.
+
 A source repo just needs any of `rules/`, `policies/`, `tirith/` at its
 root, mirroring cerberus's own layout — `policies/` may nest by category
 (subdirectories install as-is), `rules/` and `tirith/` must stay flat — see

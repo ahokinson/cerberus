@@ -49,8 +49,10 @@ scripts: git state, kubectl/terraform context, tokenizing.
 
 ## policy
 
-`policy` hands cupcake the hook payload verbatim, evaluated against a store
-cerberus owns outright at
+`policy` hands cupcake the hook event with one addition: under a `cerberus`
+key, which of the paths the call names are the guard's own files (see
+CERB-POL-004). A Rego policy cannot resolve a path, so cerberus does it
+first. The event is evaluated against a store cerberus owns outright at
 `${XDG_CONFIG_HOME:-$HOME/.config}/cerberus/cupcake/`, passed to
 `cupcake eval` via `--global-config`. cerberus's own policies live in its
 `policies/claude/cerberus/` directory there. The canonical `.rego` files
@@ -86,13 +88,21 @@ never sees live git/process/settings state, so anything needing that stays
   `.circleci/config.yml`) or a git hook — the same trust-boundary shape as
   SANDBOX-003, applied to CI instead of Claude's own settings.
 - **CERB-POL-004 guard-self-protection**. Denies a file-writing tool
-  pointed at cerberus's, tirith's, or cupcake's own runtime configuration.
+  pointed at one of the guard's own files: cerberus's rules, policies,
+  config and state, its plugins, and any harness's hook or settings file,
+  in the home directory or in a project. It goes by the paths cerberus
+  resolved, not by how a path is spelled, so `rules/../config.toml` and a
+  path through a symlink are caught, and a checkout that merely has a
+  directory named `cerberus/rules/` is not.
   This is `health`'s canary for the policy head's global-store content.
 
 ## risk
 
-`risk` scans Bash command strings via tirith, which ships its own
-extensive built-in detections that already apply with zero configuration.
+`risk` scans shell command strings via tirith: a `Bash` call, and a
+`Monitor` call, which runs one too. tirith ships its own extensive built-in
+detections that already apply with zero configuration. cerberus runs it
+with every `TIRITH_*` variable removed from its environment but the one it
+sets, so nothing inherited can tell tirith to fail open.
 cerberus adds an overlay on top of those, applied via `TIRITH_POLICY_ROOT` in
 **every** repo. A repo's own `.tirith/policy.yaml` is never read: cerberus
 owns what the risk head enforces, the same way it owns the cupcake store, so
@@ -156,7 +166,14 @@ just `tirith rule test`; see [CONTRIBUTING.md](../CONTRIBUTING.md).
   severity/paranoia filtering. Tirith-side counterpart to CERB-POL-004 —
   this is `health`'s canary for the risk head's overlay content.
 
+## Counts, and the lockout
+
 Per-session deny counts are kept in cerberus's state database whether or not
 auditing is on (a count holds no command text). Read them with
 `cerberus violations <session_id>`, which prints `risk=`, `policy=` and
-`judgement=` lines, for a statusline or script to use.
+`judgement=` lines, then `gate=` for the calls the guard itself stopped
+(while degraded, or while the session was locked), for a statusline or
+script to use.
+
+Once the three heads' counts add up to `[guard] max_denies` (20 by
+default), the session is locked: see [Configuration](configuration.md).
