@@ -13,37 +13,71 @@ writes it out to the right runtime location for that head.
 a string. The canonical scripts live in this repo's [`rules/`](../crates/cerberus/rules/)
 directory.
 
-Four ship with cerberus. Every one of them runs through `judgement`, since
+Five ship with cerberus. Every one of them runs through `judgement`, since
 that's the only head that can see live process, git, and settings state, but
 they serve different purposes. Each carries its purpose as a comment at the
 top of its file:
 
 - **git-safety** *(general risk avoidance)*. Protects against irreversible
   loss of work: branch switches or discards with uncommitted changes,
-  force-pushing over remote commits your local history doesn't have,
   force-deleting a branch with unmerged commits, rebasing or amending
   history already pushed upstream, and `git clean -f` actually removing
-  files (it stays quiet on a no-op clean).
+  files (it stays quiet on a no-op clean). And it blocks the two pushes
+  that change what everyone else has, with no carve-out:
+  - CONTEXT-008: a push to the remote's default branch, however the
+    destination is spelled (`main`, `HEAD:main`, a bare `git push` while on
+    it, `--all`). The default branch is what the clone recorded for that
+    remote; a clone with no record falls back to `main` and `master`.
+  - CONTEXT-009: any force push: `-f`, `--force`, `--force-with-lease`,
+    `--force-if-includes`, or a `+refspec`.
+
+  Pushing a branch of your own and opening a pull request is untouched.
 - **environment-awareness** *(contextual bad decisions)*. Blocks
   `kubectl delete` or `terraform destroy`/`apply` while the active context
   or workspace name looks like production.
-- **release-hygiene** *(governance policy)*. Blocks `npm publish` and
-  `cargo publish` when the working tree has uncommitted changes, so what
-  ships always matches a real commit.
+- **release-hygiene** *(governance policy)*. Blocks the calls that ship
+  work and cannot be taken back: publishing a package with `npm`, `pnpm`,
+  `yarn`, `bun` or `cargo` (RELEASE-002; a `--dry-run` is allowed), and `gh
+  pr merge` and `gh release create` (RELEASE-003). An agent does everything
+  up to that step; a person takes it.
 - **sandbox-integrity** *(governance policy)*. Blocks the agent from
-  weakening its own sandbox three ways: setting the Bash tool's
-  `dangerouslyDisableSandbox` flag (SANDBOX-001), running a shell command
-  that edits the `sandbox` config in a Claude `settings.json` (SANDBOX-002),
-  or pointing a file-writing tool at a Claude `settings.json` at all
-  (SANDBOX-003). That last one is unconditional — a `Write` replaces the
-  whole file, so the dangerous edit is exactly the one that deletes the
-  sandbox block and never mentions it. Those decisions belong to a human.
-  SANDBOX-001 and SANDBOX-003 double as `health`'s canaries for the
-  judgement head.
+  weakening its own sandbox or its own guard:
+  - SANDBOX-001: setting the Bash tool's `dangerouslyDisableSandbox` flag.
+  - SANDBOX-002: a shell command that writes one of the guard's own files.
+    Those are a harness's hook and settings files (a Claude
+    `settings.json`, Codex's `hooks.json` and `config.toml`, Cursor's
+    `hooks.json`, in the home directory or in a project) and cerberus's own
+    rules, policies, config and state. Only a plain read of one (`cat`,
+    `grep`, `ls`, `jq`, …) goes through; `rm`, `mv`, `chmod`, `sed -i`, a
+    redirect, and an interpreter handed a script that names one do not.
+  - SANDBOX-003: the same write made with a tool. Any tool that names one
+    of those files is denied unless it only reads, so an MCP file tool
+    nobody listed is covered.
+  - SANDBOX-004: the cerberus commands that change what is enforced:
+    `trust`, `unlock`, `source add`, `source remove`, `source sync --yes`.
+    A best-effort early deny; each of them also refuses without a terminal.
+
+  Which files are the guard's is decided from the path a word resolves to,
+  not from how it is spelled, so `~`, `..` and a symlink are followed and a
+  checkout with a directory named `cerberus/rules/` is left alone. Those
+  decisions belong to a human. SANDBOX-001 and SANDBOX-003 double as
+  `health`'s canaries for the judgement head.
+- **agent-boundaries** *(governance policy)*. Keeps an agent from starting
+  another one the guard does not see:
+  - AGENT-001: a shell command that starts Claude Code or Codex with its
+    hooks or sandbox switched off on the command line (`claude --bare`,
+    `--safe-mode`, `--settings`, `--setting-sources`; `codex --disable
+    hooks`, `-c features.hooks=false`, `--ignore-user-config`,
+    `--dangerously-bypass-approvals-and-sandbox`, a `danger-full-access`
+    sandbox). Starting either one the ordinary way is allowed: that agent
+    is guarded like this one.
+  - AGENT-002: a `RemoteTrigger` call that creates, changes or runs a cloud
+    scheduled task. A cloud run loads none of the machine's hooks. Listing
+    tasks and reading their runs is allowed.
 
 To add a personal rule, drop a `.rhai` file into the runtime rules
 directory. Nothing needs rebuilding, and re-running `init` leaves it alone,
-since `init` only ever writes the four shipped filenames. See
+since `init` only ever writes the five shipped filenames. See
 [CONTRIBUTING.md](../CONTRIBUTING.md) for the native function API available to
 scripts: git state, kubectl/terraform context, tokenizing.
 

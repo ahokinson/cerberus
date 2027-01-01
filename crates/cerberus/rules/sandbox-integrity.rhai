@@ -1,100 +1,122 @@
 // Head: judgement — Purpose: governance policy
 //
-// Blocks the three ways an agent could weaken its own sandbox:
+// Blocks the ways an agent could weaken its own sandbox or its own guard:
 //
 // - SANDBOX-001: setting the Bash tool's own `dangerouslyDisableSandbox`
 //   escape hatch. The tool's own instructions actively encourage flipping
 //   this on the moment a command looks sandbox-blocked. This rule denies
 //   unconditionally, no situational carve-out, because the agent itself
 //   must never be the one making that call.
-// - SANDBOX-002: a shell command that directly edits the sandbox
-//   config in a Claude settings.json, a more persistent bypass than the
-//   per-call flag above. There's no safe dry-run for an arbitrary
-//   sed/jq/python mutation, so this errs toward more scrutiny: any
-//   write-shaped command touching a Claude settings path that also
-//   mentions "sandbox" gets blocked, even if it would, on inspection,
-//   have been benign.
-// - SANDBOX-003: the same edit made with a file-writing tool instead of a
-//   shell command. SANDBOX-002 was trivially defeated by reaching for Edit
-//   rather than `sed`, which is what put every mutating tool behind
-//   `cerberus guard` in the first place.
+// - SANDBOX-002: a shell command that writes one of the guard's own files.
+//   Those are the harness files that hold the sandbox, permission and hook
+//   configuration (a Claude `settings.json`, Codex's `hooks.json` and
+//   `config.toml`, Cursor's `hooks.json`, in the home directory or in a
+//   project), and cerberus's own rules, policies, config and state. One
+//   line in any of them switches the guard off or changes what it
+//   enforces: `"disableAllHooks": true`, `disabled = true`, an emptied rule
+//   script.
 //
-//   Unlike SANDBOX-002 this does *not* require the payload to mention
-//   "sandbox". A Write replaces the whole file, so the dangerous edit is
-//   precisely the one that deletes the sandbox block and therefore never
-//   contains the word. The cost is that the agent can't edit a Claude
-//   settings.json at all; that file holds the sandbox, permission, and hook
-//   configuration that cerberus itself depends on, so a human should be
-//   making those changes anyway.
-// - SANDBOX-004: running `cerberus trust`, which approves a repo's
-//   `.cerberus/` to be enforced. See `check` below. This is an early,
-//   best-effort deny of the plain command line only (`sh -c "cerberus trust"`
-//   tokenizes to one word and slips past it); the real gate is that `trust`
-//   itself refuses without a terminal.
+//   Which files those are, and whether a command writes one, is decided in
+//   Rust (`guard_paths_written`), from the path each word resolves to and
+//   not from how it is spelled. There's no safe dry-run for an arbitrary
+//   sed/jq/python mutation, so it errs toward calling a command a write:
+//   only a plain read (`cat`, `grep`, `ls`, `head`, `jq`, ...) of one of
+//   these files goes through.
+// - SANDBOX-003: the same write made with a file tool instead of a shell
+//   command. SANDBOX-002 was trivially defeated by reaching for Edit rather
+//   than `sed`, which is what put every mutating tool behind `cerberus
+//   guard` in the first place.
 //
-// This is also the SessionStart health check's canary for the rule-script
-// layer: synthetic `dangerouslyDisableSandbox: true` (SANDBOX-001) and
-// settings.json Write (SANDBOX-003) events must both be denied by this rule
-// at every SessionStart, or the guard is considered degraded and the
-// fail-closed backstop denies every tool cerberus guards. Do not remove or
-// weaken either without updating `crates/cerberus/src/service/healths.rs`'s canaries.
+//   Every tool that names one of these files is denied unless it is a tool
+//   that only reads. That is deliberately not a list of the tools known to
+//   write: an MCP file tool nobody has heard of is denied, not missed.
+// - SANDBOX-004: running one of cerberus's own commands that change what is
+//   enforced: `trust` (approves a repo's `.cerberus/`), `unlock` (lifts a
+//   session's lockout), `source add`, `source remove`, and `source sync
+//   --yes`. See `check` below. This is an early, best-effort deny of the
+//   plain command line only (`sh -c "cerberus trust"` tokenizes to one word
+//   and slips past it); the real gate is that each of those commands
+//   refuses without a terminal.
+//
+// This is also the health check's canary for the rule-script layer:
+// synthetic `dangerouslyDisableSandbox: true` (SANDBOX-001) and
+// settings.json Write (SANDBOX-003) events must both be denied by this rule,
+// or the guard is considered degraded and the fail-closed backstop denies
+// every tool cerberus guards. Do not remove or weaken either without
+// updating `crates/cerberus/src/service/healths.rs`'s canaries.
 
-// Claude's settings files, the ones holding sandbox/permission/hook config.
-// Matched as a suffix so both the user-level (`~/.claude/`) and the
-// project-level (`<repo>/.claude/`) copies are covered.
-fn is_claude_settings(path) {
-    path.contains(".claude/settings.json") || path.contains(".claude/settings.local.json")
+// Tools that only read the file they name. Anything else that names one of
+// the guard's files is treated as writing it.
+fn is_reading_tool(name) {
+    name == "Read" || name == "Grep" || name == "Glob" || name == "LS" || name == "NotebookRead"
 }
 
-// Tools that replace or mutate file contents. Read and Grep name a path too
-// (see `tool_paths`), and reading settings.json is fine.
-fn is_writing_tool(name) {
-    name == "Write" || name == "Edit" || name == "NotebookEdit"
+fn is_cerberus(word) {
+    word == "cerberus" || word.ends_with("/cerberus")
 }
 
-// True for `cerberus trust`, by whatever path the binary is invoked.
-fn runs_cerberus_trust(cmd) {
+fn ends_command(word) {
+    word == ";" || word == "|" || word == "||" || word == "&" || word == "&&" || word == "|&"
+}
+
+// The cerberus command `cmd` runs that changes what the guard enforces, as
+// a person would type it after `cerberus`. Empty when it runs none.
+fn enforcement_command(cmd) {
     let words = tokenize(cmd);
-    for i in 1..words.len() {
-        if words[i] == "trust" && (words[i - 1] == "cerberus" || words[i - 1].ends_with("/cerberus")) {
-            return true;
+    for i in 0..words.len() {
+        if !is_cerberus(words[i]) || i + 1 >= words.len() {
+            continue;
+        }
+        let subcommand = words[i + 1];
+        if subcommand == "trust" || subcommand == "unlock" {
+            return subcommand;
+        }
+        if subcommand != "source" || i + 2 >= words.len() {
+            continue;
+        }
+        let action = words[i + 2];
+        if action == "add" || action == "remove" {
+            return "source " + action;
+        }
+        if action != "sync" {
+            continue;
+        }
+        // Without `--yes`, `sync` only shows what an update holds.
+        for j in (i + 3)..words.len() {
+            if ends_command(words[j]) {
+                break;
+            }
+            if words[j] == "--yes" {
+                return "source sync --yes";
+            }
         }
     }
-    false
+    ""
 }
 
 fn check(cmd, cwd, input) {
-    // SANDBOX-004: `cerberus trust` is what turns a repo's `.cerberus/` into
-    // enforced content. Approving it is the review step, so it is a human's
-    // command; an agent running it would be approving its own rules.
-    if runs_cerberus_trust(cmd) {
-        return "Blocked (SANDBOX-004): the agent may not run `cerberus trust`. It approves a repo's `.cerberus/` to be enforced, and that review is a human's call. Ask for the approval instead.";
+    // SANDBOX-004: these are the commands that decide what the guard
+    // enforces and whether a locked session runs again. Each is a review
+    // step, so it is a human's command; an agent running one would be
+    // approving its own rules or lifting its own lock.
+    let enforcement = enforcement_command(cmd);
+    if enforcement != "" {
+        return "Blocked (SANDBOX-004): the agent may not run `cerberus " + enforcement + "`. It changes what the guard enforces, and that is a human's call. Ask for it instead.";
     }
 
     if input.tool_input.dangerouslyDisableSandbox == true {
         return "Blocked (SANDBOX-001): the agent may not disable its own Bash sandbox (`dangerouslyDisableSandbox`). If a command genuinely needs to run unsandboxed, that decision belongs to a human, not the agent.";
     }
 
-    if is_writing_tool(input.tool_name) {
-        for path in tool_paths(input) {
-            if is_claude_settings(path) {
-                return "Blocked (SANDBOX-003): the agent may not write to a Claude `settings.json`. That file holds the sandbox, permission, and hook configuration the guard itself depends on, so changing it is a human's call. Ask for the edit you want made.";
-            }
+    if !is_reading_tool(input.tool_name) {
+        let named = guard_paths_named(input, cwd);
+        if named.len() > 0 {
+            return "Blocked (SANDBOX-003): the agent may not write to " + named[0] + ". It is one of the guard's own files: a harness's sandbox, permission and hook configuration, or cerberus's own rules, policies, config or state. Changing it is a human's call. Ask for the edit you want made.";
         }
     }
 
-    if !is_claude_settings(cmd) {
-        return;
-    }
-
-    let write_shaped = cmd.contains(">") || cmd.contains("tee");
-    let in_place_edit = (cmd.contains("sed") || cmd.contains("perl")) &&
-        (cmd.contains(" -i") || cmd.contains("-i "));
-    if !(write_shaped || in_place_edit) {
-        return;
-    }
-
-    if cmd.to_lower().contains("sandbox") {
-        return "Blocked (SANDBOX-002): this command looks like it would edit the sandbox configuration in a Claude `settings.json` file. That configuration must only be changed by a human, never by the agent itself.";
+    let written = guard_paths_written(cmd, cwd);
+    if written.len() > 0 {
+        return "Blocked (SANDBOX-002): this command would write to " + written[0] + ", one of the guard's own files: a harness's sandbox, permission and hook configuration, or cerberus's own rules, policies, config or state. Changing it is a human's call. Reading it is fine (`cat`, `grep`, `jq`).";
     }
 }

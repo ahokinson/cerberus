@@ -89,13 +89,13 @@ the situational explanation. Picking a purpose:
 - **contextual bad decisions**: needs live state to tell safe from
   dangerous. The same command is fine in one situation and not in another.
 
-A rule can need `judgement`'s live-state access (git, kubectl,
-`settings.json`) while reading as a fixed governance invariant rather than
-a situational call. See `rules/sandbox-integrity.rhai` and
-`rules/release-hygiene.rhai`. `judgement` is the mechanism for anything
-requiring state introspection that `risk`'s pattern-matching or `policy`'s
-static rules can't do, and it isn't reserved for genuinely situational
-checks.
+A rule can need what only `judgement` has (git state, a resolved path, a
+tokenized command line) while reading as a fixed governance invariant
+rather than a situational call. See `rules/sandbox-integrity.rhai`,
+`rules/agent-boundaries.rhai` and `rules/release-hygiene.rhai`.
+`judgement` is the mechanism for anything `risk`'s pattern-matching or
+`policy`'s static rules can't do, and it isn't reserved for genuinely
+situational checks.
 
 ### Native function API
 
@@ -203,10 +203,10 @@ call names that are the guard's own files, already resolved
 (`guard-self-protection.rego` is the policy that reads it). A policy rule
 must be decidable from that event alone: `tool_name`, `tool_input`, `cwd`,
 and so on. If your
-check needs to shell out or read live state, it belongs in `judgement`
-instead, even if it reads like a fixed governance invariant (see
-`rules/sandbox-integrity.rhai` and `rules/release-hygiene.rhai` for
-examples of exactly that).
+check needs to shell out, read live state, or take a command line apart,
+it belongs in `judgement` instead, even if it reads like a fixed governance
+invariant (see `rules/sandbox-integrity.rhai` and
+`rules/release-hygiene.rhai` for examples of exactly that).
 
 ### Content shape
 
@@ -438,7 +438,9 @@ once.
 `crates/cerberus/src/heads/judgement/engine.rs`'s tests exercise the shipped `.rhai` scripts
 end-to-end through `engine::evaluate`: fixture git repos for
 `git-safety.rhai`, direct command and JSON checks for
-`sandbox-integrity.rhai`.
+`sandbox-integrity.rhai`, `agent-boundaries.rhai` and
+`release-hygiene.rhai`. `tests/commands.rs` runs one of each kind of deny
+through the real binary, against the rule scripts as `init` installs them.
 
 `environment-awareness.rhai`'s `kubectl`/`terraform` calls aren't covered by
 `cargo test`, which would need a real cluster and workspace. Verify those

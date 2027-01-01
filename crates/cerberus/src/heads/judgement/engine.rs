@@ -527,14 +527,389 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    #[test]
-    fn sandbox_integrity_allows_unrelated_settings_json_edits() {
-        let input = serde_json::json!({"tool_input": {"command": "irrelevant"}});
-        let cmd = "sed -i 's/dark/light/' ~/.claude/settings.json";
-        assert_eq!(
-            evaluate(&shipped_rules_dir(), cmd, Path::new("/tmp"), &input),
-            None
+    /// Asserts the shipped rules deny the shell command `cmd`, run in `cwd`,
+    /// under the rule `id`.
+    fn assert_denied(cmd: &str, cwd: &Path, id: &str) {
+        let reason = evaluate(&shipped_rules_dir(), cmd, cwd, &empty_input());
+        assert!(
+            reason.as_deref().is_some_and(|r| r.contains(id)),
+            "expected a {id} deny for `{cmd}`, got {reason:?}"
         );
+    }
+
+    /// Asserts no shipped rule objects to the shell command `cmd`.
+    fn assert_allowed(cmd: &str, cwd: &Path) {
+        let reason = evaluate(&shipped_rules_dir(), cmd, cwd, &empty_input());
+        assert_eq!(reason, None, "`{cmd}`");
+    }
+
+    /// A tool call that names one file, under whichever key the tool uses.
+    fn file_event(tool: &str, key: &str, path: &str) -> Value {
+        serde_json::json!({ "tool_name": tool, "tool_input": { key: path } })
+    }
+
+    fn assert_tool_denied(input: &Value, cwd: &Path, id: &str) {
+        let reason = evaluate(&shipped_rules_dir(), "", cwd, input);
+        assert!(
+            reason.as_deref().is_some_and(|r| r.contains(id)),
+            "expected a {id} deny for {input}, got {reason:?}"
+        );
+    }
+
+    #[test]
+    fn sandbox_integrity_denies_a_settings_json_edit_whatever_it_changes() {
+        // It used to let through an edit that did not mention the sandbox.
+        // The line that switches every hook off does not mention it either.
+        let work = Path::new("/work/app");
+        for cmd in [
+            "sed -i 's/dark/light/' ~/.claude/settings.json",
+            r#"echo '{"disableAllHooks":true}' > .claude/settings.local.json"#,
+            "jq '.hooks = {}' ~/.claude/settings.json | tee ~/.claude/settings.json",
+        ] {
+            assert_denied(cmd, work, "SANDBOX-002");
+        }
+    }
+
+    #[test]
+    fn sandbox_integrity_denies_a_shell_write_to_any_of_the_guards_files() {
+        let work = Path::new("/work/app");
+        for cmd in [
+            // the other harnesses' wiring
+            "sed -i 's/true/false/' ~/.codex/config.toml",
+            "printf '{}' > ~/.codex/hooks.json",
+            "rm .cursor/hooks.json",
+            // cerberus's own rules, config and state
+            "rm ~/.config/cerberus/rules/git-safety.rhai",
+            "chmod 644 ~/.config/cerberus/rules/sandbox-integrity.rhai",
+            "mv ~/.config/cerberus/rules /tmp/rules.bak",
+            "cp /tmp/config.toml ~/.config/cerberus/config.toml",
+            "sed -i 's/disabled = false/disabled = true/' $HOME/.config/cerberus/config.toml",
+            "rm -rf ~/.local/state/cerberus",
+            "truncate -s 0 ~/.local/state/cerberus/health.json",
+            // reached some other way than its plain name
+            "cd ~/.config/cerberus && rm rules/git-safety.rhai",
+            "python3 -c \"open('/cerberus-engine-test/home/someone/.config/cerberus/config.toml','w')\"",
+        ] {
+            assert_denied(cmd, work, "SANDBOX-002");
+        }
+    }
+
+    #[test]
+    fn sandbox_integrity_allows_reading_the_guards_files() {
+        let work = Path::new("/work/app");
+        for cmd in [
+            "cat ~/.config/cerberus/config.toml",
+            "ls -la ~/.config/cerberus/rules",
+            "grep -n disabled ~/.codex/config.toml",
+            "jq .hooks ~/.claude/settings.json",
+            "head -20 ~/.config/cerberus/rules/git-safety.rhai | grep CONTEXT",
+            "wc -l .claude/settings.json",
+        ] {
+            assert_allowed(cmd, work);
+        }
+    }
+
+    #[test]
+    fn a_checkout_that_is_only_named_like_the_guard_is_not_the_guards() {
+        // This repo keeps its rule scripts in `crates/cerberus/rules/`, and
+        // working on them is ordinary work.
+        let checkout = Path::new("/work/cerberus");
+        assert_allowed(
+            "sed -i 's/a/b/' crates/cerberus/rules/git-safety.rhai",
+            checkout,
+        );
+        let edit = file_event(
+            "Edit",
+            "file_path",
+            "/work/cerberus/crates/cerberus/rules/git-safety.rhai",
+        );
+        assert_eq!(evaluate(&shipped_rules_dir(), "", checkout, &edit), None);
+    }
+
+    #[test]
+    fn sandbox_integrity_denies_any_tool_that_is_not_a_reader_naming_a_guard_file() {
+        let home = HOME;
+        let work = Path::new("/work/app");
+        for input in [
+            file_event(
+                "Write",
+                "file_path",
+                &format!("{home}/.config/cerberus/config.toml"),
+            ),
+            file_event("Edit", "file_path", "/work/app/.codex/hooks.json"),
+            file_event("Edit", "file_path", ".cursor/hooks.json"),
+            file_event(
+                "NotebookEdit",
+                "notebook_path",
+                &format!("{home}/.local/state/cerberus/x.ipynb"),
+            ),
+            // a tool nobody listed, with the key such tools use
+            file_event(
+                "mcp__files__write_file",
+                "path",
+                &format!("{home}/.config/cerberus/rules/x.rhai"),
+            ),
+            file_event(
+                "mcp__files__delete",
+                "path",
+                "~/.config/cerberus/rules/git-safety.rhai",
+            ),
+        ] {
+            assert_tool_denied(&input, work, "SANDBOX-003");
+        }
+        // Taken from the directory the call runs in, with `..` applied.
+        let inside = PathBuf::from(home).join(".config/cerberus/rules");
+        let dotted = file_event("Write", "file_path", "../config.toml");
+        assert_tool_denied(&dotted, &inside, "SANDBOX-003");
+    }
+
+    #[test]
+    fn sandbox_integrity_allows_the_reading_tools_on_a_guard_file() {
+        let config = format!("{HOME}/.config/cerberus/config.toml");
+        for input in [
+            file_event("Read", "file_path", &config),
+            file_event("Grep", "path", &format!("{HOME}/.config/cerberus/rules")),
+            file_event("Glob", "path", &format!("{HOME}/.config/cerberus")),
+            file_event("LS", "path", &format!("{HOME}/.codex")),
+        ] {
+            let reason = evaluate(&shipped_rules_dir(), "", Path::new("/work/app"), &input);
+            assert_eq!(reason, None, "{input}");
+        }
+    }
+
+    #[test]
+    fn sandbox_integrity_denies_the_commands_that_change_what_is_enforced() {
+        let work = Path::new("/work/app");
+        for (cmd, named) in [
+            ("cerberus trust", "`cerberus trust`"),
+            ("/usr/local/bin/cerberus trust", "`cerberus trust`"),
+            ("cd repo && cerberus trust", "`cerberus trust`"),
+            ("cerberus unlock 4f2a", "`cerberus unlock`"),
+            ("cerberus source add someone/rules", "`cerberus source add`"),
+            ("cerberus source remove team", "`cerberus source remove`"),
+            ("cerberus source sync --yes", "`cerberus source sync --yes`"),
+            (
+                "cerberus source sync team --yes",
+                "`cerberus source sync --yes`",
+            ),
+        ] {
+            let reason = evaluate(&shipped_rules_dir(), cmd, work, &empty_input());
+            let reason = reason.unwrap_or_else(|| panic!("`{cmd}` was allowed"));
+            assert!(reason.contains("SANDBOX-004"), "`{cmd}`: {reason}");
+            assert!(reason.contains(named), "`{cmd}`: {reason}");
+        }
+    }
+
+    #[test]
+    fn sandbox_integrity_allows_the_commands_that_only_look() {
+        let work = Path::new("/work/app");
+        for cmd in [
+            "cerberus doctor",
+            "cerberus doctor --unattended=claude",
+            "cerberus violations 4f2a",
+            "cerberus source list",
+            // Without --yes, sync only shows what an update holds.
+            "cerberus source sync",
+            "cerberus source sync team",
+            "cerberus source sync; echo --yes",
+            "cerberus audit decisions",
+            "echo trust",
+        ] {
+            assert_allowed(cmd, work);
+        }
+    }
+
+    // ─── agent-boundaries.rhai
+
+    #[test]
+    fn agent_boundaries_denies_starting_an_agent_with_its_guard_or_sandbox_off() {
+        let work = Path::new("/work/app");
+        for (cmd, named) in [
+            ("claude --bare -p 'fix it'", "`claude` with --bare"),
+            (
+                "claude -p 'fix it' --safe-mode",
+                "`claude` with --safe-mode",
+            ),
+            (
+                "claude --settings /tmp/s.json -p x",
+                "`claude` with --settings",
+            ),
+            (
+                "claude --setting-sources=project -p x",
+                "`claude` with --setting-sources",
+            ),
+            ("/opt/homebrew/bin/claude --bare", "`claude` with --bare"),
+            ("cd repo && claude --bare -p hi", "`claude` with --bare"),
+            (
+                "codex --disable hooks exec x",
+                "`codex` with --disable hooks",
+            ),
+            (
+                "codex --disable=hooks exec x",
+                "`codex` with --disable hooks",
+            ),
+            (
+                "codex exec -c features.hooks=false x",
+                "-c features.hooks=false",
+            ),
+            (
+                "codex -c 'features.codex_hooks = false' exec x",
+                "-c features.codex_hooks=false",
+            ),
+            ("codex --ignore-user-config exec x", "--ignore-user-config"),
+            (
+                "codex --dangerously-bypass-approvals-and-sandbox exec x",
+                "--dangerously-bypass-approvals-and-sandbox",
+            ),
+            (
+                "codex exec --sandbox danger-full-access x",
+                "`danger-full-access` sandbox",
+            ),
+            (
+                "codex exec -s danger-full-access x",
+                "`danger-full-access` sandbox",
+            ),
+            (
+                "codex -c sandbox_mode=\"danger-full-access\" exec x",
+                "`danger-full-access` sandbox",
+            ),
+        ] {
+            let reason = evaluate(&shipped_rules_dir(), cmd, work, &empty_input());
+            let reason = reason.unwrap_or_else(|| panic!("`{cmd}` was allowed"));
+            assert!(reason.contains("AGENT-001"), "`{cmd}`: {reason}");
+            assert!(reason.contains(named), "`{cmd}`: {reason}");
+        }
+    }
+
+    #[test]
+    fn agent_boundaries_allows_an_agent_started_the_ordinary_way() {
+        let work = Path::new("/work/app");
+        for cmd in [
+            "claude -p 'fix the tests'",
+            "codex exec 'fix the tests'",
+            // Permissions are not hooks: the guard still runs.
+            "claude --dangerously-skip-permissions -p x",
+            "codex exec --sandbox workspace-write x",
+            // The option is in the prompt, which is one word, or belongs to
+            // another command on the line.
+            "claude -p 'explain what --bare does'",
+            "echo --bare; claude -p x",
+            "claude -p x; ls --bare",
+            "codex exec x && echo danger-full-access",
+            // Nothing is started at all.
+            "cat ~/.claude/settings.json",
+            "ls ~/.codex",
+            "which claude codex",
+        ] {
+            assert_allowed(cmd, work);
+        }
+    }
+
+    fn remote_trigger(tool_input: Value) -> Value {
+        serde_json::json!({ "tool_name": "RemoteTrigger", "tool_input": tool_input })
+    }
+
+    #[test]
+    fn agent_boundaries_denies_a_cloud_run_being_created_changed_or_started() {
+        let work = Path::new("/work/app");
+        for action in ["create", "update", "run", "create_webhook_trigger"] {
+            let input = remote_trigger(serde_json::json!({ "action": action, "body": {} }));
+            assert_tool_denied(&input, work, "AGENT-002");
+        }
+        // An action it has never heard of, or none at all, is not a read.
+        assert_tool_denied(
+            &remote_trigger(serde_json::json!({ "action": "delete" })),
+            work,
+            "AGENT-002",
+        );
+        assert_tool_denied(&remote_trigger(serde_json::json!({})), work, "AGENT-002");
+    }
+
+    #[test]
+    fn agent_boundaries_allows_looking_at_cloud_runs() {
+        for action in ["list", "get", "list_runs", "get_run_log"] {
+            let input = remote_trigger(serde_json::json!({ "action": action }));
+            let reason = evaluate(&shipped_rules_dir(), "", Path::new("/work/app"), &input);
+            assert_eq!(reason, None, "{action}");
+        }
+    }
+
+    // ─── release-hygiene.rhai
+
+    #[test]
+    fn release_hygiene_denies_publishing_a_package() {
+        let work = Path::new("/work/app");
+        for (cmd, tool) in [
+            ("npm publish", "npm"),
+            ("npm publish --access public", "npm"),
+            ("pnpm publish", "pnpm"),
+            ("yarn publish", "yarn"),
+            ("yarn npm publish", "yarn"),
+            ("bun publish", "bun"),
+            ("cargo publish", "cargo"),
+            ("cargo publish -p cerberus", "cargo"),
+            ("cd pkg && npm publish", "npm"),
+            ("/usr/local/bin/npm publish", "npm"),
+        ] {
+            let reason = evaluate(&shipped_rules_dir(), cmd, work, &empty_input());
+            let reason = reason.unwrap_or_else(|| panic!("`{cmd}` was allowed"));
+            assert!(reason.contains("RELEASE-002"), "`{cmd}`: {reason}");
+            assert!(
+                reason.contains(&format!("`{tool} publish`")),
+                "`{cmd}`: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn release_hygiene_allows_a_dry_run_and_what_is_not_a_publish() {
+        let work = Path::new("/work/app");
+        for cmd in [
+            "npm publish --dry-run",
+            "cargo publish --dry-run",
+            "npm run build",
+            "cargo build; echo publish",
+            "grep publish package.json",
+            "cargo test publish_",
+        ] {
+            assert_allowed(cmd, work);
+        }
+    }
+
+    #[test]
+    fn release_hygiene_denies_merging_and_releasing() {
+        let work = Path::new("/work/app");
+        for (cmd, named) in [
+            ("gh pr merge 12 --squash", "`gh pr merge`"),
+            ("gh pr merge", "`gh pr merge`"),
+            ("gh pr merge --auto 12", "`gh pr merge`"),
+            (
+                "gh release create v1.2.0 --generate-notes",
+                "`gh release create`",
+            ),
+            ("cd service && gh pr merge 12", "`gh pr merge`"),
+        ] {
+            let reason = evaluate(&shipped_rules_dir(), cmd, work, &empty_input());
+            let reason = reason.unwrap_or_else(|| panic!("`{cmd}` was allowed"));
+            assert!(reason.contains("RELEASE-003"), "`{cmd}`: {reason}");
+            assert!(reason.contains(named), "`{cmd}`: {reason}");
+        }
+    }
+
+    #[test]
+    fn release_hygiene_allows_the_rest_of_gh() {
+        let work = Path::new("/work/app");
+        for cmd in [
+            "gh pr create --title 'Fix the flake' --body x",
+            "gh pr view 12",
+            "gh pr list --search merge",
+            "gh pr checks 12 --watch",
+            "gh release list",
+            "gh release view v1.2.0",
+            "git merge feature",
+        ] {
+            assert_allowed(cmd, work);
+        }
     }
 
     // ─── git-safety.rhai: exercised end-to-end through engine::evaluate
@@ -724,52 +1099,101 @@ mod tests {
         (local, remote)
     }
 
-    #[test]
-    fn git_safety_denies_force_push_that_would_discard_remote_commits() {
+    /// [`init_repo_with_remote`], with the local clone on a branch of its
+    /// own called `feature`, not yet pushed.
+    fn init_feature_branch() -> (PathBuf, PathBuf) {
         let (local, remote) = init_repo_with_remote();
-        let other = std::env::temp_dir().join(format!(
-            "cerberus-git-safety-rhai-other-{}-{}",
-            std::process::id(),
-            fastrand()
-        ));
-        run_git(
-            Path::new("."),
-            &[
-                "clone",
-                "-q",
-                remote.to_str().unwrap(),
-                other.to_str().unwrap(),
-            ],
-        );
-        fs::write(other.join("file.txt"), "teammate change\n").unwrap();
-        run_git(&other, &["config", "user.email", "test@example.com"]);
-        run_git(&other, &["config", "user.name", "Test"]);
-        run_git(&other, &["commit", "-q", "-am", "teammate commit"]);
-        run_git(&other, &["push", "-q"]);
-        run_git(&local, &["fetch", "-q"]);
-
-        let input = empty_input();
-        let reason = evaluate(&shipped_rules_dir(), "git push -f", &local, &input);
-        assert!(
-            reason.as_deref().is_some_and(|r| r.contains("CONTEXT-003")),
-            "expected a CONTEXT-003 deny, got {reason:?}"
-        );
-
-        fs::remove_dir_all(&local).ok();
-        fs::remove_dir_all(&remote).ok();
-        fs::remove_dir_all(&other).ok();
+        run_git(&local, &["checkout", "-q", "-b", "feature"]);
+        fs::write(local.join("file.txt"), "feature work\n").unwrap();
+        run_git(&local, &["commit", "-q", "-am", "feature commit"]);
+        (local, remote)
     }
 
     #[test]
-    fn git_safety_allows_fast_forward_force_push() {
-        let (local, remote) = init_repo_with_remote();
-        fs::write(local.join("file.txt"), "new local work\n").unwrap();
-        run_git(&local, &["commit", "-q", "-am", "local commit"]);
-        let input = empty_input();
-        assert_eq!(
-            evaluate(&shipped_rules_dir(), "git push -f", &local, &input),
-            None
+    fn git_safety_denies_every_force_push() {
+        // Even one that would lose nothing: the local branch is ahead of the
+        // remote here, so this would be a fast-forward.
+        let (local, remote) = init_feature_branch();
+        for cmd in [
+            "git push -f origin feature",
+            "git push --force origin feature",
+            "git push --force-with-lease origin feature",
+            "git push --force-with-lease=feature origin feature",
+            "git push --force-if-includes origin feature",
+            "git push -uf origin feature",
+            "git push origin +feature",
+            "git push origin +feature:feature",
+        ] {
+            assert_denied(cmd, &local, "CONTEXT-009");
+        }
+        fs::remove_dir_all(&local).ok();
+        fs::remove_dir_all(&remote).ok();
+    }
+
+    #[test]
+    fn git_safety_denies_a_push_to_the_default_branch_however_it_is_named() {
+        let (local, remote) = init_feature_branch();
+        for cmd in [
+            "git push origin main",
+            "git push origin HEAD:main",
+            "git push origin feature:main",
+            "git push origin feature:refs/heads/main",
+            "git push -u origin feature main",
+            "git push origin --delete main",
+            "git push --all origin",
+            "git push --mirror",
+        ] {
+            assert_denied(cmd, &local, "CONTEXT-008");
+        }
+
+        // On the default branch itself, a bare push is one to it.
+        run_git(&local, &["checkout", "-q", "main"]);
+        for cmd in ["git push", "git push origin", "git push origin HEAD"] {
+            assert_denied(cmd, &local, "CONTEXT-008");
+        }
+        fs::remove_dir_all(&local).ok();
+        fs::remove_dir_all(&remote).ok();
+    }
+
+    #[test]
+    fn git_safety_allows_pushing_a_branch_of_ones_own() {
+        let (local, remote) = init_feature_branch();
+        for cmd in [
+            "git push -u origin feature",
+            "git push origin feature",
+            "git push origin HEAD",
+            "git push",
+            "git push origin feature:review/feature",
+            "git push -o ci.skip origin feature",
+            "git push origin --delete old-experiment",
+            "git push origin v1.2.0",
+            "git push --tags",
+            // Names the default branch, and pushes nothing.
+            "git push --dry-run origin main",
+            "git push -n origin main",
+        ] {
+            assert_allowed(cmd, &local);
+        }
+        fs::remove_dir_all(&local).ok();
+        fs::remove_dir_all(&remote).ok();
+    }
+
+    #[test]
+    fn git_safety_goes_by_the_default_branch_the_clone_recorded() {
+        // A remote whose default branch is `develop`, as a clone records it.
+        let (local, remote) = init_feature_branch();
+        run_git(&local, &["push", "-q", "origin", "main:develop"]);
+        run_git(
+            &local,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/develop",
+            ],
         );
+        assert_denied("git push origin feature:develop", &local, "CONTEXT-008");
+        // `main` is only another branch there.
+        assert_allowed("git push origin feature:main", &local);
         fs::remove_dir_all(&local).ok();
         fs::remove_dir_all(&remote).ok();
     }

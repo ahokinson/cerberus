@@ -64,8 +64,8 @@ anything. The guard prevents the alteration instead: cerberus knows its own
 files (its config, data and state directories, its plugins, and each
 harness's hook and settings files, wherever they sit), resolves every path
 a call names before matching it, counts a link that sits in one of its
-directories as its own wherever the link points, and denies a file tool's
-write to one.
+directories as its own wherever the link points, and denies a write to
+one, by a file tool or by a shell command.
 Reading them is allowed. The commands that change what
 is enforced (`trust`, `unlock`, `source add`/`remove`/`sync --yes`) refuse
 without a terminal, which an agent's shell does not have.

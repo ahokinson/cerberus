@@ -1,10 +1,11 @@
 // Head: judgement — Purpose: general risk avoidance
 //
 // Guards against irreversible loss of work: branch switches or discards
-// with uncommitted changes (CONTEXT-001/002), force-pushes that would
-// discard remote commits, force-deleting unmerged branches, rewriting
-// already-pushed history (rebase/amend), and `git clean -f` actually
-// removing files.
+// with uncommitted changes (CONTEXT-001/002), force-deleting unmerged
+// branches, rewriting already-pushed history (rebase/amend), and `git clean
+// -f` actually removing files. And against the two pushes that change what
+// everyone else has: a push to the remote's default branch (CONTEXT-008)
+// and a force push (CONTEXT-009).
 //
 // All the fiddly parsing (tokenizing, walking git's global flags to find
 // the subcommand, classifying checkout/switch/restore flags) happens in
@@ -68,57 +69,133 @@ fn analyze_restore(cwd, args) {
     }
 }
 
-// ─── push --force: would it discard remote commits? ────────────────────────
+// ─── push: a force push, or a push to the remote's default branch ──────────
+//
+// Both are unconditional. There used to be a CONTEXT-003 that allowed a
+// force push when the remote had nothing the local history lacked, and let
+// `--force-with-lease` through. That judged whether a force push would lose
+// commits as of the last fetch. Whether to replace what is on a remote at
+// all is the question, and it is a person's.
+
+fn force_push_reason() {
+    "Blocked (CONTEXT-009): a force push replaces what is on the remote. Push without forcing (fetch and merge first if the remote has moved), or ask a human to force it."
+}
+
+// Options to `git push` whose value is the next word.
+fn takes_a_value(option) {
+    option == "-o" || option == "--push-option" || option == "--repo" ||
+        option == "--receive-pack" || option == "--exec"
+}
+
+// True for an option that forces: `--force`, `--force-with-lease` (with or
+// without its `=<ref>`), `--force-if-includes`, and any cluster of short
+// options with `f` in it (`-f`, `-uf`).
+fn forces(option) {
+    if option.starts_with("--") {
+        return option.starts_with("--force");
+    }
+    option.contains("f")
+}
+
+// A ref as the branch it names: without `refs/heads/`.
+fn branch_of(refname) {
+    let prefix = "refs/heads/";
+    if refname.starts_with(prefix) {
+        return refname.sub_string(prefix.len());
+    }
+    refname
+}
 
 fn analyze_push(cwd, args) {
-    let forced = args.contains("-f") || args.contains("--force");
-    if !forced {
-        // --force-with-lease is deliberately not flagged: it already checks
-        // the remote hasn't moved.
-        return;
-    }
-
-    // Simplified positional parsing: good enough for the common `git push
-    // [-f] [remote] [refspec]` shapes; doesn't try to handle every flag
-    // that takes a value (e.g. `-o <option>`). Those are rare enough here
-    // that misreading one just means this check doesn't fire, the safe
-    // direction to be wrong in.
-    let positional = args.filter(|a| !a.starts_with("-"));
-    let remote = if positional.len() > 0 { positional[0] } else { "origin" };
-    let refspec = if positional.len() > 1 { positional[1] } else { "" };
-
-    let local_ref = "";
-    let remote_branch = "";
-    if refspec.contains(":") {
-        let parts = refspec.split(":", 2);
-        local_ref = parts[0];
-        remote_branch = parts[1];
-    } else if refspec != "" {
-        local_ref = refspec;
-        remote_branch = refspec;
-    } else {
-        let branch = git_current_branch(cwd);
-        if branch == "" {
+    let positional = [];
+    let every_branch = false;
+    let skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "-n" || arg == "--dry-run" {
+            // pushes nothing
             return;
         }
-        local_ref = branch;
-        remote_branch = branch;
-    }
-    if local_ref == "" {
-        local_ref = "HEAD";
+        if takes_a_value(arg) {
+            skip_next = true;
+            continue;
+        }
+        if !arg.starts_with("-") {
+            positional.push(arg);
+            continue;
+        }
+        if forces(arg) {
+            return force_push_reason();
+        }
+        if arg == "--all" || arg == "--mirror" || arg == "--branches" {
+            every_branch = true;
+        }
     }
 
-    let remote_tracking = `refs/remotes/${remote}/${remote_branch}`;
-    if !git_ref_exists(cwd, remote_tracking) {
-        // nothing known locally about the remote's state; don't guess
-        return;
+    // `git push [<remote> [<refspec>...]]`. With no remote named, git uses
+    // the current branch's upstream remote, and `origin` when it has none.
+    let upstream = git_upstream_ref(cwd);
+    let upstream_remote = "";
+    let upstream_branch = "";
+    if upstream.contains("/") {
+        let parts = upstream.split("/", 2);
+        upstream_remote = parts[0];
+        upstream_branch = parts[1];
     }
-    if git_is_ancestor(cwd, remote_tracking, local_ref) {
-        // remote is behind (or equal to) what's being pushed: a normal
-        // fast-forward
-        return;
+    let remote = if positional.len() > 0 {
+        positional[0]
+    } else if upstream_remote != "" {
+        upstream_remote
+    } else {
+        "origin"
+    };
+
+    // The remote branches this push would write.
+    let destinations = [];
+    if positional.len() < 2 {
+        // No refspec: the current branch, to its upstream if it has one.
+        let current = git_current_branch(cwd);
+        if current != "" {
+            destinations.push(current);
+        }
+        if upstream_branch != "" {
+            destinations.push(upstream_branch);
+        }
     }
-    `Blocked (CONTEXT-003): force-pushing ${local_ref} to ${remote}/${remote_branch} would discard commits present on the remote that aren't in your local history (per the last fetch). Fetch and reconcile first, or use --force-with-lease.`
+    for i in 1..positional.len() {
+        let refspec = positional[i];
+        if refspec.starts_with("+") {
+            // `+<src>:<dst>` forces that one ref
+            return force_push_reason();
+        }
+        let destination = refspec;
+        if refspec.contains(":") {
+            let sides = refspec.split(":", 2);
+            destination = sides[1];
+        }
+        if destination == "HEAD" || destination == "@" {
+            destination = git_current_branch(cwd);
+        }
+        destinations.push(branch_of(destination));
+    }
+
+    // What the clone last recorded as the remote's default branch. A clone
+    // with no record (a remote added by hand) falls back to the two names
+    // it nearly always is.
+    let recorded = git_default_branch(cwd, remote);
+    let defaults = if recorded != "" { [recorded] } else { ["main", "master"] };
+
+    if every_branch {
+        return `Blocked (CONTEXT-008): this pushes every branch to ${remote}, its default branch included. Push the branch you are working on and open a pull request; what lands on the default branch is a human's call.`;
+    }
+    for destination in destinations {
+        if defaults.contains(destination) {
+            return `Blocked (CONTEXT-008): pushing to ${remote}/${destination}, the remote's default branch. Push a branch and open a pull request instead; what lands on ${destination} is a human's call.`;
+        }
+    }
 }
 
 // ─── branch -D: force-deleting a branch with unmerged commits ──────────────

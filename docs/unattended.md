@@ -92,6 +92,29 @@ already running may still be going by the hooks it started with.
   `ScheduleWakeup` with `stop: true`, `TaskStop`, Codex's `update_goal`. A
   degraded or locked session can still explain itself and stop.
 
+## What it will not let an agent do
+
+The shipped rules hold a few lines with no carve-out, because each is the
+step a person takes. An agent does the work up to it and leaves it ready.
+
+| Rule | Denies |
+| --- | --- |
+| SANDBOX-002, SANDBOX-003 | writing one of the guard's own files, with a shell command or a tool: a harness's hook and settings files, and cerberus's rules, policies, config and state. Reading them is fine. |
+| SANDBOX-004 | `cerberus trust`, `unlock`, `source add`, `source remove`, `source sync --yes` |
+| AGENT-001 | starting Claude Code or Codex with its hooks or sandbox off: `claude --bare`, `codex --dangerously-bypass-approvals-and-sandbox`, and the like |
+| AGENT-002 | creating, changing or running a cloud scheduled task (`RemoteTrigger`) |
+| CONTEXT-008 | a push to the remote's default branch |
+| CONTEXT-009 | any force push, `--force-with-lease` included |
+| RELEASE-002 | `npm`, `pnpm`, `yarn`, `bun` or `cargo publish` |
+| RELEASE-003 | `gh pr merge`, `gh release create` |
+
+So an unattended agent can commit, push its own branch and open a pull
+request. It cannot land the work, ship it, or change the guard. See [Heads
+and rules](heads.md) for each rule. There is no switch for these: a rule of
+your own can add a deny and cannot lift one. If a shipped rule is wrong for
+how you work, change its script in
+[`crates/cerberus/rules/`](../crates/cerberus/rules/) and reinstall.
+
 ## Wire it at the system level
 
 `cerberus init` wires the guard into your user settings. That is the layer

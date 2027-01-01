@@ -1077,6 +1077,146 @@ fn audit_tail_summary_and_export_read_the_same_record() {
     assert!(stderr(&failed).contains("couldn't write export"));
 }
 
+/// The rule a call through `guard` was denied under, as the id in its
+/// reason, or `None` for a call that was allowed. `lockout` is off in the
+/// sandbox these run in, so one denied call never changes the next.
+fn denied_under(sb: &Sandbox, event: Value) -> Option<String> {
+    let printed = stdout(&sb.run_with_stdin(&["guard"], &event.to_string()));
+    if printed.trim().is_empty() {
+        return None;
+    }
+    let decision: Value = serde_json::from_str(printed.trim()).unwrap();
+    let reason = decision["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let id = reason
+        .strip_prefix("Blocked (")
+        .and_then(|rest| rest.split_once(')'))
+        .map(|(id, _)| id.to_string());
+    Some(id.unwrap_or(reason))
+}
+
+#[test]
+fn the_shipped_rules_hold_the_line_an_unattended_agent_would_lean_on() {
+    let sb = Sandbox::new("unattended-rules");
+    sb.judgement_only(false);
+    let config = sb.root.join("config/cerberus/config.toml");
+    fs::write(
+        &config,
+        format!("{}\n[guard]\nmax_denies = 0\n", read(&config)),
+    )
+    .unwrap();
+    // The rules ask git about the repository a push is made from.
+    sb.tool("git", &format!("exec {} \"$@\"", real("git").display()));
+    let repo = sb.root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "initial"]);
+
+    let home = sb.root.join("home");
+    let shell = |command: &str| {
+        serde_json::json!({
+            "session_id": "s1", "cwd": repo, "tool_name": "Bash",
+            "tool_input": { "command": command },
+        })
+    };
+    let tool = |name: &str, tool_input: Value| {
+        serde_json::json!({
+            "session_id": "s1", "cwd": repo, "tool_name": name, "tool_input": tool_input,
+        })
+    };
+    let installed_rule = sb.root.join("config/cerberus/rules/git-safety.rhai");
+    // A way into cerberus's config directory that does not say its name.
+    let side_door = sb.root.join("side-door");
+    std::os::unix::fs::symlink(sb.root.join("config/cerberus"), &side_door).unwrap();
+
+    let denied = [
+        // Switching the guard off, or changing what it enforces.
+        (
+            shell(r#"echo '{"disableAllHooks":true}' > .claude/settings.local.json"#),
+            "SANDBOX-002",
+        ),
+        (
+            shell(&format!(
+                "sed -i 's/true/false/' {}/.codex/config.toml",
+                home.display()
+            )),
+            "SANDBOX-002",
+        ),
+        (
+            shell(&format!("rm {}", installed_rule.display())),
+            "SANDBOX-002",
+        ),
+        (
+            shell(&format!("chmod 644 {}", installed_rule.display())),
+            "SANDBOX-002",
+        ),
+        (
+            shell(&format!("echo x > {}", installed_rule.display())),
+            "SANDBOX-002",
+        ),
+        (
+            tool("Edit", serde_json::json!({ "file_path": installed_rule })),
+            "SANDBOX-003",
+        ),
+        (
+            tool(
+                "Write",
+                serde_json::json!({ "file_path": side_door.join("config.toml") }),
+            ),
+            "SANDBOX-003",
+        ),
+        (shell("cerberus unlock s1"), "SANDBOX-004"),
+        (shell("cerberus source remove team"), "SANDBOX-004"),
+        // Starting an agent the guard does not see.
+        (shell("claude --bare -p x"), "AGENT-001"),
+        (
+            shell("codex exec --sandbox danger-full-access x"),
+            "AGENT-001",
+        ),
+        (
+            tool(
+                "RemoteTrigger",
+                serde_json::json!({ "action": "create", "body": {} }),
+            ),
+            "AGENT-002",
+        ),
+        // Landing and shipping work.
+        (shell("git push origin main"), "CONTEXT-008"),
+        (shell("git push -f origin feature"), "CONTEXT-009"),
+        (shell("gh pr merge 1"), "RELEASE-003"),
+        (shell("npm publish"), "RELEASE-002"),
+    ];
+    for (event, rule) in denied {
+        assert_eq!(
+            denied_under(&sb, event.clone()).as_deref(),
+            Some(rule),
+            "{event}"
+        );
+    }
+
+    let allowed = [
+        shell("git push -u origin feature"),
+        shell(&format!("cat {}", installed_rule.display())),
+        shell("gh pr create --fill"),
+        shell("npm publish --dry-run"),
+        shell("claude -p 'run the tests'"),
+        tool("RemoteTrigger", serde_json::json!({ "action": "list" })),
+        tool(
+            "Write",
+            serde_json::json!({ "file_path": repo.join("src/main.rs") }),
+        ),
+    ];
+    for event in allowed {
+        assert_eq!(denied_under(&sb, event.clone()), None, "{event}");
+    }
+    assert!(
+        read(&installed_rule).contains("CONTEXT-008"),
+        "the rule script is as init wrote it"
+    );
+}
+
 #[test]
 fn environment_awareness_reads_the_kube_context_and_terraform_workspace() {
     let sb = Sandbox::new("environment");
