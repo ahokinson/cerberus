@@ -10,7 +10,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "cerberus";
-  version = "0.1.3";
+  version = "0.1.4";
 
   # An explicit allowlist, never a raw `../.`: Nix's directory copy has no
   # notion of `.gitignore`, and the repo root holds plenty that has nothing
