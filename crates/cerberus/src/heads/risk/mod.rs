@@ -5,7 +5,7 @@ pub(crate) use overlay::has_risks;
 pub use overlay::{write_repo_overlay, write_tirith_overlay};
 
 use crate::config::Paths;
-use crate::domain::{bash_command, pretooluse_deny};
+use crate::domain::{pretooluse_deny, shell_command};
 use crate::ports::Verdict;
 use crate::process::{HEAD_DEADLINE, command_exists, run_to_exit};
 use crate::repos;
@@ -185,13 +185,13 @@ fn build_reason(findings: &[Finding]) -> String {
 
 /// The `risk` part of `guard`: command-pattern scanning via the `tirith`
 /// binary. Responds with the full ready-to-print `PreToolUse` deny JSON,
-/// allows when the call is not a Bash call or tirith itself allows, and is
-/// `Broken` when tirith is missing or gives no verdict.
+/// allows when the call runs no shell command or tirith itself allows, and
+/// is `Broken` when tirith is missing or gives no verdict.
 ///
-/// This head stays Bash-only by design even though `guard` now runs on
-/// every mutating tool: tirith scans shell command strings, and there is no
+/// This head stays shell-only by design even though `guard` now runs on
+/// every tool: tirith scans shell command strings, and there is no
 /// meaningful command to hand it for a `Write` or a `WebFetch`. See
-/// [`bash_command`] for why the tool is checked by name rather than by
+/// [`shell_command`] for why the tool is checked by name rather than by
 /// whether a `command` field happens to be present.
 ///
 /// Always applies cerberus's own overlay policy
@@ -203,7 +203,7 @@ fn build_reason(findings: &[Finding]) -> String {
 /// `.cerberus/risks/` instead (see `crate::repos`), whose overlay is used
 /// here when `cwd` is inside such a repo.
 pub fn evaluate(paths: &Paths, cwd: &Path, input: &Value) -> Verdict {
-    let Some(cmd) = bash_command(input) else {
+    let Some(cmd) = shell_command(input) else {
         return Verdict::Allow;
     };
     if !command_exists("tirith") {

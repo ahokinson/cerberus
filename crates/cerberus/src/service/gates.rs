@@ -18,13 +18,13 @@ use std::io::Write;
 /// unreadable or out of date can only send this back to the checks; there
 /// is nothing to delete that makes it allow.
 ///
-/// Which tools that covers is decided entirely by `settings::GUARD_MATCHER`,
-/// not here — a tool cerberus isn't wired for never invokes `guard` at all.
-/// That's deliberate: the matcher leaves the read-only tools out, so a
-/// degraded guard blocks everything that could change something while still
-/// letting the agent read enough to explain what broke. It's also why this
-/// runs before stdin is ever read (see `guards::decide`) and doesn't name
-/// the tool in its message.
+/// Which calls reach it is decided before it is asked, by
+/// `domain::always_allowed` (see `guards::decide`): reading, the session's
+/// own bookkeeping and the controls that end a run never get here. That's
+/// deliberate. A degraded guard blocks everything that could change
+/// something, while the agent can still read enough to explain what broke
+/// and can still stop its own loop. It's also why the message doesn't name
+/// the tool.
 pub fn evaluate(paths: &Paths) -> Option<String> {
     let record = healths::current(paths);
     if record.healthy() {

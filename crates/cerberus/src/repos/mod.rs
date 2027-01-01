@@ -27,7 +27,7 @@
 //! policy, and the judgement and policy heads are deny-only stacks.
 
 use crate::config::{self, Paths, RepoConfig};
-use crate::domain::bash_command;
+use crate::domain::shell_command;
 use crate::heads::judgement::{shell, tool};
 use crate::heads::{policy, risk};
 use crate::sources::{self, ContentCheck, Installed};
@@ -117,7 +117,7 @@ pub fn approved_for(paths: &Paths, cwd: &Path, input: &Value) -> Vec<Approved> {
         let named = cwd.join(named);
         consider(named.parent().unwrap_or(&named));
     }
-    if let Some(cmd) = bash_command(input) {
+    if let Some(cmd) = shell_command(input) {
         let words = shell::tokenize(cmd);
         for pair in words.windows(2) {
             if pair[0] == "cd" && pair[1] != "--" {

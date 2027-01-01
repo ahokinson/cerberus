@@ -3,12 +3,16 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-/// The tools `cerberus guard` is wired to judge: the ones that change state
-/// or reach the network. The read-only tools (Read, Grep, Glob) are
-/// deliberately absent — nothing they do is worth denying, and keeping the
-/// hook off the hottest tools in a session is what lets `guard` stay a
-/// subprocess-per-call design without a cache.
-const GUARD_MATCHER: &str = "Bash|Write|Edit|NotebookEdit|WebFetch|mcp__.*";
+/// The matcher that fires `cerberus guard` on every tool. Claude Code and
+/// Codex both read `*` that way.
+///
+/// This used to list the tools known to change something. A tool a harness
+/// added later was on nobody's list, so the hook never fired for it and it
+/// ran unguarded. Which calls need no judging is now `guard`'s own decision
+/// (`domain::always_allowed`), made after it has seen the call: a read-only
+/// tool costs one short process launch, and a tool nobody has heard of is
+/// judged rather than missed.
+const GUARD_MATCHER: &str = "*";
 /// `pub(crate)`: `harness::cursor`'s own merge logic runs the same
 /// remove-then-prepend idea against a differently-shaped hooks array and
 /// needs to key on the identical command string.
@@ -485,21 +489,25 @@ mod tests {
     }
 
     #[test]
-    fn the_guard_matcher_covers_the_mutating_tools_and_not_the_read_only_ones() {
-        // Guarding by matcher is what keeps guard off the hot read path, so
-        // the split is load-bearing, not cosmetic.
-        for tool in ["Bash", "Write", "Edit", "NotebookEdit", "WebFetch"] {
-            assert!(
-                GUARD_MATCHER.split('|').any(|alt| alt == tool),
-                "{tool} should be guarded"
-            );
-        }
-        for tool in ["Read", "Grep", "Glob", "Task", "TodoWrite", "WebSearch"] {
-            assert!(
-                !GUARD_MATCHER.split('|').any(|alt| alt == tool),
-                "{tool} should not be guarded"
-            );
-        }
-        assert!(GUARD_MATCHER.split('|').any(|alt| alt == "mcp__.*"));
+    fn the_guard_hook_fires_for_every_tool() {
+        // No tool is left off by a list that went stale. What needs no
+        // judging is decided inside `guard`, see `domain::always_allowed`.
+        assert_eq!(GUARD_MATCHER, "*");
+        let (merged, _) = merge(json!({}));
+        assert_eq!(merged["hooks"]["PreToolUse"][0]["matcher"], "*");
+    }
+
+    #[test]
+    fn an_entry_with_the_old_list_of_tools_is_replaced_by_the_one_for_every_tool() {
+        let (merged, report) = merge(json!({
+            "hooks": { "PreToolUse": [{
+                "matcher": "Bash|Write|Edit|NotebookEdit|WebFetch|mcp__.*",
+                "hooks": [{ "type": "command", "command": "cerberus guard" }],
+            }]}
+        }));
+        assert!(report.pretooluse_changed);
+        let pretooluse = merged["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pretooluse.len(), 1);
+        assert_eq!(pretooluse[0]["matcher"], "*");
     }
 }

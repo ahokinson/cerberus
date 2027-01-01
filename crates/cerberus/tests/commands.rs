@@ -249,19 +249,35 @@ fn gate_checks_the_guard_itself_and_denies_with_the_cause() {
 }
 
 #[test]
-fn guard_denies_before_reading_stdin_while_degraded() {
+fn a_degraded_guard_denies_what_acts_and_lets_through_what_reads_or_stops() {
     let sandbox = Sandbox::new("guard-degraded");
+    let call = |tool: &str, tool_input: &str| {
+        let payload =
+            format!(r#"{{"session_id":"s1","tool_name":"{tool}","tool_input":{tool_input}}}"#);
+        stdout(&sandbox.run_with_stdin(&["guard"], &payload))
+    };
 
-    let output = sandbox.run_with_stdin(&["guard"], "");
-    let value = json(&output);
-    assert_eq!(value["hookSpecificOutput"]["permissionDecision"], "deny");
-    let reason = value["hookSpecificOutput"]["permissionDecisionReason"]
-        .as_str()
-        .unwrap();
-    assert!(
-        reason.contains("guards are degraded"),
-        "the gate's deny, not the unreadable event's: {reason}"
-    );
+    for (tool, tool_input) in [
+        ("Bash", r#"{"command":"ls"}"#),
+        ("Write", r#"{"file_path":"/work/a.txt"}"#),
+        ("Agent", r#"{"prompt":"go"}"#),
+        ("WebSearch", r#"{"query":"x"}"#),
+        ("ScheduleWakeup", r#"{"delaySeconds":600}"#),
+        ("SomeToolShippedNextYear", "{}"),
+    ] {
+        let printed = call(tool, tool_input);
+        assert!(printed.contains("guards are degraded"), "{tool}: {printed}");
+    }
+
+    for (tool, tool_input) in [
+        ("Read", r#"{"file_path":"/work/a.txt"}"#),
+        ("Grep", r#"{"pattern":"x"}"#),
+        ("AskUserQuestion", "{}"),
+        ("CronDelete", r#"{"id":"abc"}"#),
+        ("ScheduleWakeup", r#"{"stop":true}"#),
+    ] {
+        assert_eq!(call(tool, tool_input), "", "{tool} must stay usable");
+    }
 }
 
 #[test]

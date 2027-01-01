@@ -1,15 +1,17 @@
 //! Narrow entry points compiled only for coverage-guided fuzzing.
 
 use crate::domain::{
-    bash_command, is_deny, parse_event, permission_decision, permission_reason, str_field,
-    tool_name,
+    always_allowed, is_deny, parse_event, permission_decision, permission_reason, shell_command,
+    str_field, tool_name,
 };
-use crate::harnesses::cursor;
+use crate::harnesses::{Harness, cursor};
 use crate::heads::judgement::shell;
 
 /// Exercises everything cerberus does with bytes it doesn't control: the hook
-/// event a harness sends, the decision JSON a head sends back, Cursor's
-/// payload translation, and the shell tokenizer the rules lean on.
+/// event a harness sends, the decision JSON a head sends back, each
+/// harness's payload translation (Cursor's envelope, a Codex patch), the
+/// decision about which calls need judging, and the shell tokenizer the
+/// rules lean on.
 pub fn hook_event(bytes: &[u8]) {
     let text = String::from_utf8_lossy(bytes);
 
@@ -22,9 +24,20 @@ pub fn hook_event(bytes: &[u8]) {
         let _ = tool_name(&event);
         let _ = str_field(&event, "cwd");
         let _ = str_field(&event, "session_id");
-        let _ = cursor::to_canonical(&event);
-        if let Some(command) = bash_command(&event) {
+        let _ = always_allowed(&event);
+        if let Some(command) = shell_command(&event) {
             let _ = shell::tokenize(command);
+        }
+        // Each harness's translation is tried on every event, not only the
+        // one `Harness::of` would pick, so a Codex patch parser sees input
+        // that never carried a `turn_id`.
+        let _ = Harness::of(&event);
+        for harness in [Harness::Claude, Harness::Codex, Harness::Cursor] {
+            if let Ok(events) = harness.canonical(event.clone()) {
+                for canonical in &events {
+                    let _ = always_allowed(canonical);
+                }
+            }
         }
     }
 

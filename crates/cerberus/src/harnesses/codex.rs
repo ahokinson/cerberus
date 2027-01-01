@@ -1,10 +1,11 @@
 use super::{Version, blocks_on_failure, hooks_check, settings};
 use crate::config::Paths;
-use crate::domain::Check;
+use crate::domain::{Check, str_field, tool_input_command, tool_name};
 use crate::ports::HarnessInstaller;
 use crate::process::command_exists;
+use serde_json::{Value, json};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The first Codex release whose hook handlers accept `onFailure`.
 const ON_FAILURE_SINCE: Version = (0, 173, 0);
@@ -28,6 +29,127 @@ fn hooks_disabled_by(config_path: &Path) -> Option<&'static str> {
     HOOKS_FEATURE_KEYS
         .into_iter()
         .find(|key| features.get(key).and_then(toml::Value::as_bool) == Some(false))
+}
+
+/// The tool name Codex's file edits arrive under. Its `tool_input.command`
+/// is the whole patch as text, not a command line.
+const APPLY_PATCH: &str = "apply_patch";
+
+/// The header lines that name a file in a Codex patch.
+const ADD_FILE: &str = "*** Add File: ";
+const UPDATE_FILE: &str = "*** Update File: ";
+const DELETE_FILE: &str = "*** Delete File: ";
+const MOVE_TO: &str = "*** Move to: ";
+
+/// One file's part of a Codex patch.
+#[derive(Debug, PartialEq, Eq)]
+struct Section {
+    /// The patch creates this file, as opposed to changing or deleting it.
+    creates: bool,
+    path: String,
+    /// Where an update also moves the file to.
+    moved_to: Option<String>,
+    /// The patch lines under this file's header.
+    body: String,
+}
+
+/// The path a patch header line names, if `line` is that kind of header.
+fn header<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    line.strip_prefix(prefix)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+}
+
+/// The files a Codex patch touches, in order.
+///
+/// Every rule and policy about a path reads `tool_input.file_path`, which a
+/// patch does not have: the paths are inside the patch text. Until they are
+/// pulled out, nothing path-based (the Claude settings file, CI workflows,
+/// cerberus's own files) applied to an edit Codex made.
+fn sections(patch: &str) -> Vec<Section> {
+    let mut found: Vec<Section> = Vec::new();
+    for line in patch.lines() {
+        let added = header(line, ADD_FILE);
+        let changed = header(line, UPDATE_FILE).or_else(|| header(line, DELETE_FILE));
+        if let Some(path) = added.or(changed) {
+            found.push(Section {
+                creates: added.is_some(),
+                path: path.to_string(),
+                moved_to: None,
+                body: String::new(),
+            });
+        } else if let Some(current) = found.last_mut() {
+            if let Some(target) = header(line, MOVE_TO) {
+                current.moved_to = Some(target.to_string());
+            } else if !line.starts_with("*** ") {
+                current.body.push_str(line);
+                current.body.push('\n');
+            }
+        }
+    }
+    found
+}
+
+/// The content a patch gives a file: its `+` lines with the marker removed.
+/// For a new file that is everything a `Write` of it would have carried.
+fn added_content(body: &str) -> String {
+    body.lines()
+        .filter_map(|line| line.strip_prefix('+'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The canonical events for one Codex hook event. Everything but a patch is
+/// already in Claude's shape and is returned as it came. A patch becomes one
+/// event per file it names, each with an absolute `file_path`, so the heads
+/// judge every file the patch touches:
+///
+/// - `Write` for a file it creates, and for the place it moves one to;
+/// - `Edit` for a file it changes or deletes. A deletion has no tool of its
+///   own in Claude's vocabulary, and `Edit` is what makes a path rule look
+///   at it.
+///
+/// A patch that names no file is an error: there is nothing to judge, and a
+/// patch `guard` can't read is not one it has looked at.
+pub fn to_canonical(event: Value) -> Result<Vec<Value>, String> {
+    if tool_name(&event) != Some(APPLY_PATCH) {
+        return Ok(vec![event]);
+    }
+    let found = sections(tool_input_command(&event).unwrap_or_default());
+    if found.is_empty() {
+        return Err("the patch names no file".to_string());
+    }
+    let cwd = PathBuf::from(str_field(&event, "cwd").unwrap_or_default());
+    let absolute = |path: &str| cwd.join(path).to_string_lossy().into_owned();
+    let canonical = |tool: &str, tool_input: Value| {
+        let mut canonical = event.clone();
+        canonical["tool_name"] = json!(tool);
+        canonical["tool_input"] = tool_input;
+        canonical
+    };
+
+    let mut events = Vec::new();
+    for section in &found {
+        let content = added_content(&section.body);
+        events.push(if section.creates {
+            canonical(
+                "Write",
+                json!({ "file_path": absolute(&section.path), "content": content }),
+            )
+        } else {
+            canonical(
+                "Edit",
+                json!({ "file_path": absolute(&section.path), "patch": section.body }),
+            )
+        });
+        if let Some(target) = &section.moved_to {
+            events.push(canonical(
+                "Write",
+                json!({ "file_path": absolute(target), "content": content }),
+            ));
+        }
+    }
+    Ok(events)
 }
 
 /// Codex CLI: hooks in `~/.codex/hooks.json`.
@@ -113,6 +235,111 @@ mod tests {
 
     fn cleanup(path: &Path) {
         fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    const PATCH: &str = "*** Begin Patch\n\
+        *** Add File: docs/new.md\n\
+        +# Title\n\
+        +body\n\
+        *** Update File: src/main.rs\n\
+        *** Move to: src/app.rs\n\
+        @@ fn main\n\
+        -old\n\
+        +new\n\
+        *** Delete File: /abs/old.txt\n\
+        *** End Patch";
+
+    fn patch_event(patch: &str) -> Value {
+        json!({
+            "session_id": "s1",
+            "turn_id": "t1",
+            "cwd": "/work/app",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "apply_patch",
+            "tool_input": { "command": patch },
+        })
+    }
+
+    #[test]
+    fn sections_finds_each_file_with_its_own_lines() {
+        let found = sections(PATCH);
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert_eq!(
+            found[0],
+            Section {
+                creates: true,
+                path: "docs/new.md".into(),
+                moved_to: None,
+                body: "+# Title\n+body\n".into(),
+            }
+        );
+        assert!(!found[1].creates);
+        assert_eq!(found[1].path, "src/main.rs");
+        assert_eq!(found[1].moved_to.as_deref(), Some("src/app.rs"));
+        assert_eq!(found[1].body, "@@ fn main\n-old\n+new\n");
+        assert_eq!(found[2].path, "/abs/old.txt");
+        assert_eq!(found[2].body, "");
+    }
+
+    #[test]
+    fn sections_ignores_what_names_no_file() {
+        for nothing in [
+            "",
+            "*** Begin Patch\n*** End Patch",
+            "*** Add File: \n+x",
+            "*** Move to: orphan.rs\n+x",
+            "+a line with no file above it",
+        ] {
+            assert!(sections(nothing).is_empty(), "{nothing:?}");
+        }
+    }
+
+    #[test]
+    fn a_patch_becomes_one_event_per_file_with_absolute_paths() {
+        let events = to_canonical(patch_event(PATCH)).unwrap();
+        let seen: Vec<(&str, &str)> = events
+            .iter()
+            .map(|e| {
+                (
+                    e["tool_name"].as_str().unwrap(),
+                    e["tool_input"]["file_path"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("Write", "/work/app/docs/new.md"),
+                ("Edit", "/work/app/src/main.rs"),
+                ("Write", "/work/app/src/app.rs"),
+                ("Edit", "/abs/old.txt"),
+            ]
+        );
+        assert_eq!(events[0]["tool_input"]["content"], "# Title\nbody");
+        assert_eq!(events[1]["tool_input"]["patch"], "@@ fn main\n-old\n+new\n");
+        assert_eq!(events[2]["tool_input"]["content"], "new");
+        // The rest of the envelope rides along on every one of them.
+        for event in &events {
+            assert_eq!(event["session_id"], "s1");
+            assert_eq!(event["turn_id"], "t1");
+            assert_eq!(event["cwd"], "/work/app");
+        }
+    }
+
+    #[test]
+    fn a_patch_that_names_no_file_is_an_error() {
+        let empty = to_canonical(patch_event("*** Begin Patch\n*** End Patch"));
+        assert_eq!(empty, Err("the patch names no file".to_string()));
+        let mut no_command = patch_event("");
+        no_command["tool_input"] = json!({});
+        assert!(to_canonical(no_command).is_err());
+    }
+
+    #[test]
+    fn anything_but_a_patch_is_returned_as_it_came() {
+        let bash =
+            json!({ "turn_id": "t", "tool_name": "Bash", "tool_input": { "command": "ls" } });
+        assert_eq!(to_canonical(bash.clone()), Ok(vec![bash]));
     }
 
     #[test]

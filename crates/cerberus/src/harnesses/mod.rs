@@ -1,7 +1,8 @@
 //! One module per agent harness cerberus can guard, each a
-//! [`HarnessInstaller`]. Codex CLI's wire format already matches Claude's
-//! byte for byte, so the two share [`settings::install_hooks`]; Cursor's
-//! payload differs and has its own translation in [`cursor`].
+//! [`HarnessInstaller`]. Codex CLI's hook file already matches Claude's
+//! shape, so the two share [`settings::install_hooks`]; Cursor's payload
+//! differs and has its own translation in [`cursor`], and Codex's file
+//! edits arrive as a patch that [`codex`] takes apart.
 
 pub mod claude;
 pub mod codex;
@@ -13,9 +14,66 @@ pub mod settings;
 use crate::domain::Check;
 use crate::ports::HarnessInstaller;
 use crate::process::{PROBE_DEADLINE, run_with_deadline};
+use serde_json::Value;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+
+/// Which harness sent a hook event, read off the event itself, so `cerberus
+/// guard` needs no `--harness` flag and the identical command line works in
+/// every harness's hook config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Harness {
+    /// Claude Code, and the Hermes and opencode plugins, which send
+    /// Claude's shape and carry nothing that tells them apart.
+    Claude,
+    Codex,
+    Cursor,
+}
+
+impl Harness {
+    /// Cursor names its own hook events. Codex adds a `turn_id` to every
+    /// event, required by its schema. Anything else is Claude's shape.
+    pub fn of(event: &Value) -> Self {
+        if cursor::to_canonical(event).is_some() {
+            Harness::Cursor
+        } else if event.get("turn_id").is_some() {
+            Harness::Codex
+        } else {
+            Harness::Claude
+        }
+    }
+
+    /// The name the decision record keeps.
+    pub fn name(self) -> &'static str {
+        match self {
+            Harness::Claude => "claude",
+            Harness::Codex => "codex",
+            Harness::Cursor => "cursor",
+        }
+    }
+
+    /// The canonical (Claude-shaped) events the heads judge for one hook
+    /// event: usually the event itself, Cursor's translated into Claude's
+    /// envelope, and a Codex patch as one event per file it touches. `Err`
+    /// is an event that can't be turned into something to judge.
+    pub fn canonical(self, event: Value) -> Result<Vec<Value>, String> {
+        match self {
+            Harness::Claude => Ok(vec![event]),
+            Harness::Cursor => Ok(vec![cursor::to_canonical(&event).unwrap_or(event)]),
+            Harness::Codex => codex::to_canonical(event),
+        }
+    }
+
+    /// Puts a decision in the shape this harness reads. `None` means there
+    /// is nothing to print.
+    pub fn render(self, decision: String) -> Option<String> {
+        match self {
+            Harness::Cursor => cursor::from_decision(&decision),
+            Harness::Claude | Harness::Codex => Some(decision),
+        }
+    }
+}
 
 /// A harness CLI's version: major, minor, patch.
 pub(crate) type Version = (u64, u64, u64);
@@ -156,6 +214,50 @@ mod tests {
         .unwrap();
         assert_eq!(hooks_check("h", "x", &file, true).status, Status::Ok);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_harness_is_read_off_the_event() {
+        use serde_json::json;
+        let claude = json!({ "session_id": "s", "tool_name": "Bash", "tool_input": {} });
+        assert_eq!(Harness::of(&claude), Harness::Claude);
+        let codex = json!({ "session_id": "s", "turn_id": "t", "tool_name": "Bash" });
+        assert_eq!(Harness::of(&codex), Harness::Codex);
+        let cursor = json!({ "hook_event_name": "beforeShellExecution", "command": "ls" });
+        assert_eq!(Harness::of(&cursor), Harness::Cursor);
+        assert_eq!(Harness::of(&json!({})), Harness::Claude);
+
+        assert_eq!(Harness::Claude.name(), "claude");
+        assert_eq!(Harness::Codex.name(), "codex");
+        assert_eq!(Harness::Cursor.name(), "cursor");
+    }
+
+    #[test]
+    fn each_harness_gets_its_own_canonical_events_and_its_own_answer() {
+        use serde_json::json;
+        let claude = json!({ "tool_name": "Bash", "tool_input": { "command": "ls" } });
+        assert_eq!(
+            Harness::Claude.canonical(claude.clone()),
+            Ok(vec![claude.clone()])
+        );
+
+        let cursor = json!({ "hook_event_name": "beforeShellExecution", "command": "ls" });
+        let events = Harness::Cursor.canonical(cursor).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["tool_name"], "Bash");
+        assert_eq!(events[0]["tool_input"]["command"], "ls");
+
+        let patch = json!({
+            "turn_id": "t", "cwd": "/w", "tool_name": "apply_patch",
+            "tool_input": { "command": "*** Add File: a\n+x\n*** Add File: b\n+y" },
+        });
+        assert_eq!(Harness::Codex.canonical(patch).unwrap().len(), 2);
+
+        let deny = crate::domain::pretooluse_deny("no");
+        assert_eq!(Harness::Claude.render(deny.clone()), Some(deny.clone()));
+        assert_eq!(Harness::Codex.render(deny.clone()), Some(deny.clone()));
+        let rendered = Harness::Cursor.render(deny).unwrap();
+        assert!(rendered.contains("\"permission\":\"deny\""), "{rendered}");
     }
 
     #[test]

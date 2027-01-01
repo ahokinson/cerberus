@@ -6,7 +6,7 @@ pub mod tool;
 
 use crate::config;
 use crate::config::Paths;
-use crate::domain::{bash_command, pretooluse_deny};
+use crate::domain::{pretooluse_deny, shell_command};
 use crate::ports::Verdict;
 use crate::repos;
 use serde_json::Value;
@@ -30,7 +30,8 @@ use std::path::Path;
 /// is the last layer, read from its approved snapshot (`crate::repos`).
 ///
 /// This is the only head that runs on every tool `guard` is wired for, so
-/// `cmd` is `""` rather than absent for a non-Bash call: a script reaches
+/// `cmd` is `""` rather than absent for a call that runs no shell command:
+/// a script reaches
 /// the tool it's actually looking at through `input.tool_name` and
 /// `tool_paths(input)`. Bailing out here on a missing command (as this used
 /// to) would silently no-op every rule on every `Write`, `Edit`, and
@@ -40,7 +41,7 @@ use std::path::Path;
 /// ends the walk: a deny responds, and a script that could not be evaluated
 /// is `Broken`, naming the script and the layer's directory.
 pub fn evaluate(paths: &Paths, input: &Value, cwd: &Path) -> Verdict {
-    let cmd = bash_command(input).unwrap_or("");
+    let cmd = shell_command(input).unwrap_or("");
 
     let mut layers = vec![paths.rule_scripts_dir()];
     layers.extend(

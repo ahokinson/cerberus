@@ -2,16 +2,17 @@ use crate::config;
 use crate::config::Paths;
 use crate::domain::Head;
 use crate::domain::{
-    parse_event, permission_decision, permission_reason, pretooluse_ask, pretooluse_deny,
-    read_stdin_raw, str_field,
+    always_allowed, parse_event, permission_decision, permission_reason, pretooluse_ask,
+    pretooluse_deny, read_stdin_raw, str_field,
 };
-use crate::harnesses::cursor;
+use crate::harnesses::Harness;
 use crate::heads;
 use crate::ports::{HeadEvaluator, ToolCall, Verdict};
 use crate::service::gates;
 use crate::state::attestations;
 use crate::state::audits as audit;
 use crate::state::violations;
+use serde_json::Value;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -88,73 +89,84 @@ fn dispatch(heads: &[Box<dyn HeadEvaluator + '_>], call: &ToolCall) -> Option<Ob
 
 /// Judges one hook event and returns what to print: nothing for an allow.
 ///
-/// `gate` runs first, unconditionally, and before the event is read; if it
-/// allows, the heads enabled in `config::enabled_heads` run in their fixed
+/// The hook fires for every tool, so the first thing settled is whether the
+/// call needs judging at all (`domain::always_allowed`): reading, session
+/// bookkeeping and the controls that end a run go straight through, with no
+/// gate, no heads and no record. A call that can't be read is denied, since
+/// there is no telling which kind it was.
+///
+/// Everything else meets `gate`, which answers before any head is asked. If
+/// it allows, the heads enabled in `config::enabled_heads` run in their fixed
 /// order, stopping at the first one with an objection (a deny, an ask, or a
 /// head that could not evaluate).
 ///
-/// Cursor's payload shape differs enough from Claude/Codex's that it needs
-/// translating into their shared envelope before anything downstream sees
-/// it (`harness::cursor::to_canonical`). Every other harness takes today's
-/// path completely unchanged, including Codex, whose shape already
-/// matches Claude's byte-for-byte. Dispatch is self-describing from the
-/// payload's own `hook_event_name`, so `cerberus guard` needs no
-/// `--harness` flag: the identical command line works verbatim in every
-/// harness's hook config.
+/// Which harness sent the event is read off the event (`Harness::of`), so
+/// `cerberus guard` needs no `--harness` flag. One hook event can be several
+/// things to judge: a Codex patch becomes one canonical event per file it
+/// touches, and the call goes through only if every one of them does.
 fn decide(paths: &Paths, read_event: impl FnOnce() -> String) -> Option<String> {
-    if let Some(output) = gates::evaluate(paths) {
-        return Some(output);
-    }
-
-    let raw = read_event();
-    let Some(parsed) = parse_event(&raw) else {
+    let Some(parsed) = parse_event(&read_event()) else {
         return Some(pretooluse_deny(UNREADABLE_EVENT));
     };
+    let harness = Harness::of(&parsed);
+    let events = match harness.canonical(parsed) {
+        Ok(events) => events,
+        Err(why) => return harness.render(pretooluse_deny(&unreadable_call(&why))),
+    };
+    let judged: Vec<&Value> = events.iter().filter(|e| !always_allowed(e)).collect();
+    if judged.is_empty() {
+        return None;
+    }
 
-    let canonical = cursor::to_canonical(&parsed);
-    let is_cursor = canonical.is_some();
-    let input = canonical.unwrap_or(parsed);
-    // cupcake forwards its input verbatim; for a translated payload
-    // "verbatim" has to mean the canonical envelope, since that's the only
-    // shape cerberus's own Rego policies (and cupcake's `--harness claude`
-    // store) understand.
-    let raw_for_policy = if is_cursor { input.to_string() } else { raw };
-
-    let cwd: PathBuf = str_field(&input, "cwd")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let session_id = str_field(&input, "session_id");
+    if let Some(output) = gates::evaluate(paths) {
+        return harness.render(output);
+    }
 
     let heads = heads::evaluators(paths, &config::enabled_heads(paths));
-    let call = ToolCall {
-        input: &input,
-        raw: &raw_for_policy,
-        cwd: &cwd,
-    };
-    let Some(Objection {
-        head,
-        output,
-        broken,
-    }) = dispatch(&heads, &call)
-    else {
-        audit::record_allow(paths, &input);
-        return None;
-    };
-    // A head that stopped working since the last health check means the
-    // record no longer describes this machine. Dropping it makes the next
-    // call's gate run the checks, which is what names the fault and, if it
-    // is still there, denies everything until it is fixed.
-    if broken {
-        attestations::discard(paths);
+    for input in &judged {
+        let cwd: PathBuf = str_field(input, "cwd")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        // What cupcake is handed is the canonical event, the only shape
+        // cerberus's own Rego policies (and cupcake's `--harness claude`
+        // store) understand.
+        let call = ToolCall {
+            input,
+            raw: &input.to_string(),
+            cwd: &cwd,
+        };
+        let Some(Objection {
+            head,
+            output,
+            broken,
+        }) = dispatch(&heads, &call)
+        else {
+            continue;
+        };
+        // A head that stopped working since the last health check means the
+        // record no longer describes this machine. Dropping it makes the
+        // next call's gate run the checks, which is what names the fault
+        // and, if it is still there, denies everything until it is fixed.
+        if broken {
+            attestations::discard(paths);
+        }
+        violations::record_if_denied(paths, str_field(input, "session_id"), head, &output);
+        audit::record(paths, head, input, &output, harness.name());
+        return harness.render(output);
     }
 
-    violations::record_if_denied(paths, session_id, head, &output);
-    audit::record(paths, head, &input, &output, is_cursor);
-    if is_cursor {
-        cursor::from_decision(&output)
-    } else {
-        Some(output)
+    for input in &judged {
+        audit::record_allow(paths, input);
     }
+    None
+}
+
+fn unreadable_call(why: &str) -> String {
+    format!(
+        "Blocked: cerberus could not read what this tool call would do ({why}), so the call was \
+        not judged. cerberus fails closed rather than let a call through unjudged. Do not retry \
+        it or work around it."
+    )
 }
 
 /// Prints what `decided` came to and returns the process exit code.
@@ -376,15 +388,128 @@ mod tests {
         }
     }
 
+    fn event(tool: &str, tool_input: Value) -> String {
+        json!({
+            "session_id": "guards-test",
+            "cwd": "/",
+            "tool_name": tool,
+            "tool_input": tool_input,
+        })
+        .to_string()
+    }
+
     #[test]
-    fn the_gate_answers_before_the_event_is_read() {
+    fn the_gate_answers_before_any_head_is_asked() {
         // Nothing is installed in this tree, so the gate's own check fails.
         let paths = scratch_paths("guards-gate-first");
-        let output = decide(&paths, || {
-            panic!("the event must not be read while degraded")
-        })
-        .expect("the gate's deny");
+        let output = decide(&paths, || bash("ls")).expect("the gate's deny");
         assert!(reason_of(&output).contains("Agent tool guards are degraded"));
+    }
+
+    #[test]
+    fn a_degraded_guard_still_lets_the_agent_read_ask_and_stop() {
+        let paths = scratch_paths("guards-degraded-reads");
+        for allowed in [
+            event("Read", json!({ "file_path": "/work/notes.md" })),
+            event("Grep", json!({ "pattern": "TODO" })),
+            event("AskUserQuestion", json!({})),
+            event("CronDelete", json!({ "id": "abc" })),
+            event("ScheduleWakeup", json!({ "stop": true })),
+            event("update_goal", json!({ "status": "blocked" })),
+        ] {
+            assert_eq!(decide(&paths, || allowed.clone()), None, "{allowed}");
+        }
+        assert!(
+            attestations::load(&paths).is_none(),
+            "none of those so much as checked the guard's health"
+        );
+        // Going on with the loop is not stopping it.
+        let again = event("ScheduleWakeup", json!({ "delaySeconds": 600 }));
+        assert!(decide(&paths, || again).is_some());
+    }
+
+    #[test]
+    fn a_tool_nobody_has_heard_of_reaches_the_heads() {
+        let paths = healthy_paths("guards-unknown-tool");
+        std::fs::write(
+            paths.rule_scripts_dir().join("tripwire.rhai"),
+            r#"fn check(cmd, cwd, input) {
+                if input.tool_name == "SomeToolShippedNextYear" { "Blocked (T-NEW)" }
+            }"#,
+        )
+        .unwrap();
+        let output = decide(&paths, || event("SomeToolShippedNextYear", json!({})));
+        assert_eq!(reason_of(&output.expect("a deny")), "Blocked (T-NEW)");
+    }
+
+    #[test]
+    fn a_monitor_command_is_a_shell_command_to_the_rules() {
+        let paths = healthy_paths("guards-monitor");
+        std::fs::write(
+            paths.rule_scripts_dir().join("tripwire.rhai"),
+            r#"fn check(cmd, cwd, input) { if cmd.contains("boom") { "Blocked (T-MON)" } }"#,
+        )
+        .unwrap();
+        let output = decide(&paths, || {
+            event("Monitor", json!({ "command": "boom --watch" }))
+        });
+        assert_eq!(reason_of(&output.expect("a deny")), "Blocked (T-MON)");
+    }
+
+    /// A Codex event: the same envelope with the `turn_id` Codex always adds.
+    fn codex_patch(patch: &str) -> String {
+        json!({
+            "session_id": "guards-test",
+            "turn_id": "turn-1",
+            "cwd": "/work/app",
+            "tool_name": "apply_patch",
+            "tool_input": { "command": patch },
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn every_file_a_codex_patch_touches_is_judged() {
+        let paths = healthy_paths("guards-codex-patch");
+        let harmless = "*** Begin Patch\n*** Update File: src/main.rs\n@@\n-a\n+b\n*** End Patch";
+        assert_eq!(decide(&paths, || codex_patch(harmless)), None);
+
+        // The second file is one the agent may not write, and shipped
+        // SANDBOX-003 reads it from the path the patch names.
+        let sneaky = "*** Begin Patch\n*** Update File: src/main.rs\n@@\n-a\n+b\n\
+                      *** Add File: .claude/settings.json\n+{}\n*** End Patch";
+        let output = decide(&paths, || codex_patch(sneaky)).expect("a deny");
+        assert!(reason_of(&output).contains("SANDBOX-003"), "{output}");
+    }
+
+    #[test]
+    fn a_codex_patch_that_names_no_file_is_denied() {
+        let paths = healthy_paths("guards-codex-empty-patch");
+        let output = decide(&paths, || codex_patch("*** Begin Patch\n*** End Patch"));
+        let reason = reason_of(&output.expect("a deny"));
+        assert!(reason.contains("could not read what this tool call would do"));
+        assert!(reason.contains("the patch names no file"), "{reason}");
+    }
+
+    #[test]
+    fn a_cursor_event_gets_its_answer_in_cursors_shape_even_from_the_gate() {
+        let paths = scratch_paths("guards-cursor-gate");
+        let shell = json!({
+            "hook_event_name": "beforeShellExecution",
+            "conversation_id": "c1",
+            "cwd": "/",
+            "command": "ls",
+        })
+        .to_string();
+        let output = decide(&paths, || shell).expect("the gate's deny");
+        let parsed: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(parsed["permission"], "deny");
+        assert!(
+            parsed["agent_message"]
+                .as_str()
+                .unwrap()
+                .contains("guards are degraded")
+        );
     }
 
     #[test]

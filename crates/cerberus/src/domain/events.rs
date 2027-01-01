@@ -46,17 +46,24 @@ pub fn tool_name(input: &Value) -> Option<&str> {
     str_field(input, "tool_name")
 }
 
-/// `tool_input.command`, but only for the Bash tool.
+/// The tools whose `tool_input.command` is a command line a shell runs.
+/// `Monitor` starts a background command and streams its output back; the
+/// command is as much a shell command as one the Bash tool runs, and used to
+/// reach the heads as a call with nothing to scan.
+const SHELL_TOOLS: [&str; 2] = ["Bash", "Monitor"];
+
+/// `tool_input.command`, but only for a tool that hands it to a shell.
 ///
 /// The `tool_name` gate is not cosmetic. An MCP tool may carry its own
 /// `tool_input.command` meaning something entirely non-shell (`"deploy"`,
 /// say); handing that to tirith's command-pattern scanner or to
 /// `shell::tokenize` would invent findings out of a string that was never a
-/// shell command. A missing `tool_name` is treated as Bash so hand-fed
-/// events and the synthetic health canaries keep working.
-pub fn bash_command(input: &Value) -> Option<&str> {
+/// shell command. A missing `tool_name` is treated as a shell call so
+/// hand-fed events and the synthetic health canaries keep working.
+pub fn shell_command(input: &Value) -> Option<&str> {
     match tool_name(input) {
-        Some("Bash") | None => tool_input_command(input),
+        None => tool_input_command(input),
+        Some(tool) if SHELL_TOOLS.contains(&tool) => tool_input_command(input),
         Some(_) => None,
     }
 }
@@ -102,26 +109,33 @@ mod tests {
     }
 
     #[test]
-    fn bash_command_reads_the_command_for_the_bash_tool() {
-        let v = json!({ "tool_name": "Bash", "tool_input": { "command": "ls" } });
-        assert_eq!(bash_command(&v), Some("ls"));
+    fn shell_command_reads_the_command_for_the_tools_that_run_one() {
+        for tool in ["Bash", "Monitor"] {
+            let v = json!({ "tool_name": tool, "tool_input": { "command": "ls" } });
+            assert_eq!(shell_command(&v), Some("ls"), "{tool}");
+        }
     }
 
     #[test]
-    fn bash_command_is_none_for_other_tools() {
+    fn shell_command_is_none_for_other_tools() {
         // A Write event has no command at all.
         let write = json!({ "tool_name": "Write", "tool_input": { "file_path": "/x" } });
-        assert_eq!(bash_command(&write), None);
+        assert_eq!(shell_command(&write), None);
         // An MCP tool may have a `command` that isn't a shell command. It must
         // never reach tirith or the tokenizer.
         let mcp = json!({ "tool_name": "mcp__deploy__run", "tool_input": { "command": "deploy" } });
-        assert_eq!(bash_command(&mcp), None);
+        assert_eq!(shell_command(&mcp), None);
+        // Nor is a Codex patch a command line, though it arrives under the
+        // same key.
+        let patch =
+            json!({ "tool_name": "apply_patch", "tool_input": { "command": "*** Begin Patch" } });
+        assert_eq!(shell_command(&patch), None);
     }
 
     #[test]
-    fn bash_command_treats_a_missing_tool_name_as_bash() {
+    fn shell_command_treats_a_missing_tool_name_as_a_shell_call() {
         let v = json!({ "tool_input": { "command": "ls" } });
-        assert_eq!(bash_command(&v), Some("ls"));
+        assert_eq!(shell_command(&v), Some("ls"));
     }
 
     #[test]
