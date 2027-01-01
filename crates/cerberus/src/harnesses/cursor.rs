@@ -17,15 +17,17 @@
 //! remove-then-prepend dance `settings::merge` does, though it still
 //! prepends to keep cerberus first defensively.
 
-use super::{Harness, Layer, not_in_use, seen_check};
+use super::{Harness, Layer, definition_of, not_in_use, seen_check};
 use crate::config::Paths;
 use crate::domain::permission_decision;
 use crate::domain::{Check, Status};
 use crate::harnesses::settings::{GUARD_COMMAND, array_entry, install_into};
 use crate::ports::HarnessInstaller;
+use crate::state::sightings;
 use serde_json::{Value, json};
 use std::io;
 use std::path::Path;
+use std::time::SystemTime;
 
 const BEFORE_SHELL_EXECUTION: &str = "beforeShellExecution";
 const BEFORE_MCP_EXECUTION: &str = "beforeMCPExecution";
@@ -154,7 +156,17 @@ impl HarnessInstaller for Cursor {
     }
 
     fn install(&self, paths: &Paths) -> Vec<String> {
-        match install_hooks(&paths.cursor_hooks_json()) {
+        let installed = install_hooks(&paths.cursor_hooks_json());
+        // The definition is remembered as of now, so the next call Cursor
+        // makes is the one that proves it.
+        let layer = Layer::read(paths.cursor_hooks_json());
+        sightings::first_seen(
+            paths,
+            self.name(),
+            &definition_of([&layer]),
+            SystemTime::now(),
+        );
+        match installed {
             Ok(report) => {
                 if report.before_shell_execution_changed {
                     println!(
@@ -187,18 +199,19 @@ impl HarnessInstaller for Cursor {
         if !self.expected(paths) {
             return vec![not_in_use(HOOKS_ID, LABEL)];
         }
-        let file = paths.cursor_hooks_json();
-        let hooks = hooks_check(&Layer::read(file.clone()));
+        let layer = Layer::read(paths.cursor_hooks_json());
+        let hooks = hooks_check(&layer);
         let reads_right = hooks.status != Status::Exposed;
         let mut checks = vec![hooks];
         if reads_right {
-            checks.extend(seen_check(
+            checks.push(seen_check(
                 "seen.cursor",
                 LABEL,
                 Harness::Cursor,
                 paths,
-                &[file],
+                &definition_of([&layer]),
                 SEEN_HOW,
+                SystemTime::now(),
             ));
         }
         checks
@@ -461,7 +474,12 @@ mod tests {
         assert_eq!(wired[1].id, "seen.cursor");
         assert_eq!(wired[1].status, Status::Exposed);
 
-        crate::state::sightings::record(&paths, Harness::Cursor.name());
+        // A call made after cerberus first saw those hooks.
+        sightings::testing::seen_at(
+            &paths,
+            Harness::Cursor.name(),
+            SystemTime::now() + std::time::Duration::from_secs(1),
+        );
         assert_eq!(Cursor.checks(&paths, Path::new("/"))[1].status, Status::Ok);
 
         let preflight = Cursor.preflight(&paths, Path::new("/"));

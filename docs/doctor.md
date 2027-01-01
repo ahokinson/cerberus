@@ -76,7 +76,7 @@ only run once the guard is being called. None of these degrades the guard:
 | `hooks.claude`, `hooks.codex` | the guard hook is missing from that harness's hooks file, names only some tools, or does not block when the hook fails; or a setting in any layer switches hooks off. Read the way the harness reads them: the system layer, the user's file, and the project files in and above the directory you ran it in. |
 | `hooks.cursor` | the guard hook is missing from either event cerberus wires |
 | `plugin.hermes`, `plugin.opencode` | the plugin is missing, for a harness that's installed |
-| `seen.claude`, `seen.codex`, `seen.cursor` | the harness has not called the guard since its hook definition last changed. On Codex that is what a hook nobody has trusted looks like. |
+| `seen.claude`, `seen.codex`, `seen.cursor` | the harness has not called the guard since cerberus first saw its hooks as they read now. On Codex that is what a hook nobody has trusted looks like. To clear it, make one tool call in the harness and run `doctor` again. |
 | `repo.cerberus` | the repo you ran it in has a `.cerberus/` that isn't approved, or has changed since it was (the approved copy still enforces). Reported `ok` when approved and current. See [repo-local rules](repos.md). |
 | `repo.native` | the repo has its own `.tirith/policy.yaml` or `.cupcake/`, which cerberus deliberately doesn't read |
 

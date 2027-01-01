@@ -6,7 +6,7 @@
 //! by a layer cerberus does not read. The one thing that shows a hook fires
 //! is a call arriving. So `cerberus guard` leaves a stamp each time a
 //! harness calls it, and `doctor` asks whether that stamp is newer than the
-//! last change to the harness's hook definition.
+//! moment cerberus first saw the harness's hook definition as it reads now.
 
 use crate::config::Paths;
 use serde::{Deserialize, Serialize};
@@ -41,24 +41,32 @@ pub fn last(paths: &Paths, harness: &str) -> Option<SystemTime> {
     fs::metadata(paths.seen_file(harness)).ok()?.modified().ok()
 }
 
-/// A harness's hook definition as `doctor` last read it, and the earliest
-/// moment that definition is known to have been in place.
+/// A harness's hook definition, and the moment cerberus first saw it read
+/// that way.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 struct Definition {
     text: String,
     since: SystemTime,
 }
 
-/// The moment since which `harness`'s hook definition has read `text`.
+/// The moment cerberus first saw `harness`'s hook definition read `text`:
+/// `now`, when this is the first time, and then remembered.
 ///
-/// `changed` is when the files that hold the definition were last written.
-/// A definition that differs from the remembered one changed no later than
-/// that, so that is its moment, and it is remembered. One that matches keeps
-/// the moment it was given before: the files have been written since, but
-/// not in the part that wires the guard. Without that, every unrelated edit
-/// to a settings file would make `doctor` ask for the hook to be proven
-/// again.
-pub fn in_place_since(paths: &Paths, harness: &str, text: &str, changed: SystemTime) -> SystemTime {
+/// A call that arrived after that moment was made under this definition.
+/// The moment is when cerberus noticed, not when the file says it changed,
+/// and that is deliberate. A file's own time does not say when its content
+/// became what it is: one moved into place keeps the time it had before,
+/// and one that is a link into a read-only store (a settings file nix
+/// manages) carries no time of its own at all. Going by either would let a
+/// call made under the old definition stand as proof of the new one.
+///
+/// The cost is an order. After the hooks change, cerberus has to see the
+/// new definition before the call that proves it: `init` records it as it
+/// writes it, and `doctor` as it reads it.
+///
+/// A definition that matches the remembered one keeps its moment, so an
+/// edit somewhere else in the same settings file asks for no new proof.
+pub fn first_seen(paths: &Paths, harness: &str, text: &str, now: SystemTime) -> SystemTime {
     let file = paths.definition_file(harness);
     let remembered: Option<Definition> = fs::read_to_string(&file)
         .ok()
@@ -70,7 +78,7 @@ pub fn in_place_since(paths: &Paths, harness: &str, text: &str, changed: SystemT
     }
     let definition = Definition {
         text: text.to_string(),
-        since: changed,
+        since: now,
     };
     if let Some(dir) = file.parent() {
         let _ = fs::create_dir_all(dir);
@@ -78,11 +86,30 @@ pub fn in_place_since(paths: &Paths, harness: &str, text: &str, changed: SystemT
     if let Ok(raw) = serde_json::to_string(&definition) {
         let _ = fs::write(&file, raw);
     }
-    changed
+    now
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// Leaves `harness`'s stamp as a call at `at` would have: a test's way
+    /// of placing a call before or after some other moment without waiting
+    /// for the clock.
+    pub(crate) fn seen_at(paths: &Paths, harness: &str, at: SystemTime) {
+        record(paths, harness);
+        fs::File::options()
+            .append(true)
+            .open(paths.seen_file(harness))
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::testing::seen_at;
     use super::*;
     use crate::service::healths::testing::scratch_paths;
     use std::time::Duration;
@@ -103,13 +130,11 @@ mod tests {
         assert_eq!(last(&paths, "codex"), None, "the stamp is per harness");
 
         // An old stamp, as from an earlier session.
-        let long_ago = SystemTime::now() - Duration::from_secs(3600);
-        fs::File::options()
-            .append(true)
-            .open(paths.seen_file("claude"))
-            .unwrap()
-            .set_modified(long_ago)
-            .unwrap();
+        seen_at(
+            &paths,
+            "claude",
+            SystemTime::now() - Duration::from_secs(3600),
+        );
         assert!(last(&paths, "claude").unwrap() < first);
         record(&paths, "claude");
         assert!(last(&paths, "claude").unwrap() >= first);
@@ -132,19 +157,16 @@ mod tests {
         let tuesday = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000);
         let wednesday = SystemTime::UNIX_EPOCH + Duration::from_secs(3_000);
 
-        assert_eq!(in_place_since(&paths, "claude", "hooks v1", monday), monday);
-        // The file was written again on Tuesday, but the hooks read the same.
+        assert_eq!(first_seen(&paths, "claude", "hooks v1", monday), monday);
+        // Looked at again on Tuesday, and the hooks read the same.
+        assert_eq!(first_seen(&paths, "claude", "hooks v1", tuesday), monday);
+        // On Wednesday the hooks themselves read differently.
         assert_eq!(
-            in_place_since(&paths, "claude", "hooks v1", tuesday),
-            monday
-        );
-        // On Wednesday the hooks themselves changed.
-        assert_eq!(
-            in_place_since(&paths, "claude", "hooks v2", wednesday),
+            first_seen(&paths, "claude", "hooks v2", wednesday),
             wednesday
         );
         assert_eq!(
-            in_place_since(&paths, "codex", "hooks v1", tuesday),
+            first_seen(&paths, "codex", "hooks v1", tuesday),
             tuesday,
             "each harness has its own"
         );
@@ -157,9 +179,9 @@ mod tests {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, "not json").unwrap();
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(5_000);
-        assert_eq!(in_place_since(&paths, "claude", "hooks", now), now);
+        assert_eq!(first_seen(&paths, "claude", "hooks", now), now);
         assert_eq!(
-            in_place_since(&paths, "claude", "hooks", now + Duration::from_secs(9)),
+            first_seen(&paths, "claude", "hooks", now + Duration::from_secs(9)),
             now
         );
     }

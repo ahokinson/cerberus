@@ -47,10 +47,22 @@ And these are warnings, yours to weigh:
 `seen` is the check that reading a file cannot replace. A hooks file says
 what a harness was asked to run. Only a call arriving shows that it does.
 `cerberus guard` leaves a stamp each time a harness calls it, and the check
-passes when that stamp is newer than the last change to the harness's hook
-definition. To clear it, make one tool call in the harness and run the
-preflight again. An edit to the same settings file that leaves the hooks
-alone does not ask for new proof.
+passes when that stamp is newer than the moment cerberus first saw the
+harness's hooks as they read now. `cerberus init` notes that moment when it
+writes the hooks, and `cerberus doctor` when it finds hooks it has not seen
+before. So:
+
+- After `cerberus init`: make one tool call in the harness, then run the
+  preflight.
+- After the hooks change some other way (by hand, or by whatever manages
+  the file for you): run `cerberus doctor` once so it sees them, make one
+  tool call, and run the preflight.
+
+It does not go by the settings file's own time. A file moved into place
+keeps its old time, and a file that is a link into a read-only store has
+none worth reading. An edit that leaves the hooks alone asks for no new
+proof. Make the call from a session started after the change: one that was
+already running may still be going by the hooks it started with.
 
 ## What the guard does while you are away
 

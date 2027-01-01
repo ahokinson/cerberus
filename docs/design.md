@@ -63,7 +63,9 @@ agent could once edit it. Health does not compare the installed copies with
 anything. The guard prevents the alteration instead: cerberus knows its own
 files (its config, data and state directories, its plugins, and each
 harness's hook and settings files, wherever they sit), resolves every path
-a call names before matching it, and denies a file tool's write to one.
+a call names before matching it, counts a link that sits in one of its
+directories as its own wherever the link points, and denies a file tool's
+write to one.
 Reading them is allowed. The commands that change what
 is enforced (`trust`, `unlock`, `source add`/`remove`/`sync --yes`) refuse
 without a terminal, which an agent's shell does not have.
@@ -81,8 +83,10 @@ through, and a tool nobody has heard of is judged.
 A hooks file says what a harness was asked to run. Codex skips a hook
 nobody has trusted; either harness has settings that switch hooks off. So
 `guard` leaves a stamp each time a harness calls it, and `doctor` reports a
-harness that has not called since its hook definition last changed. See
-[Running unattended](unattended.md).
+harness that has not called since cerberus first saw its hooks as they read
+now. That moment is when cerberus noticed, not the file's own time, which a
+file moved into place or linked from a read-only store does not keep
+honestly. See [Running unattended](unattended.md).
 
 ## Three heads
 

@@ -1,10 +1,14 @@
-use super::{Harness, Layer, Version, blocks_on_failure, in_and_above, seen_check, settings};
+use super::{
+    Harness, Layer, Version, blocks_on_failure, definition_of, in_and_above, seen_check, settings,
+};
 use crate::config::Paths;
 use crate::domain::{Check, Status};
 use crate::ports::HarnessInstaller;
 use crate::process::command_exists;
+use crate::state::sightings;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// The first Claude Code release whose hook handlers accept `onFailure`.
 const ON_FAILURE_SINCE: Version = (2, 1, 295);
@@ -65,6 +69,13 @@ impl Layers {
         self.managed
             .as_ref()
             .filter(|layer| settings::guard_fault(&layer.settings).is_none())
+    }
+
+    /// The hook definition Claude Code has in every directory: the system
+    /// level's and the user's. A project's own is left out, since it
+    /// applies to that project alone.
+    fn definition(&self) -> String {
+        definition_of(self.managed.iter().chain(std::iter::once(&self.user)))
     }
 
     /// The value the layers come to for a yes-or-no setting at `keys`, and
@@ -166,24 +177,19 @@ fn hooks_check(layers: &Layers) -> Check {
 
 /// The wiring check, and then, once the wiring reads right, the check that
 /// Claude Code acts on it.
-fn wiring_checks(paths: &Paths, layers: &Layers) -> Vec<Check> {
+fn wiring_checks(paths: &Paths, layers: &Layers, now: SystemTime) -> Vec<Check> {
     let hooks = hooks_check(layers);
     let reads_right = hooks.status != Status::Exposed;
     let mut checks = vec![hooks];
     if reads_right {
-        let files: Vec<PathBuf> = layers
-            .managed
-            .iter()
-            .chain(std::iter::once(&layers.user))
-            .map(|layer| layer.path.clone())
-            .collect();
-        checks.extend(seen_check(
+        checks.push(seen_check(
             "seen.claude",
             LABEL,
             Harness::Claude,
             paths,
-            &files,
+            &layers.definition(),
             SEEN_HOW,
+            now,
         ));
     }
     checks
@@ -371,12 +377,16 @@ impl HarnessInstaller for Claude {
                 paths.claude_settings_json().display()
             )),
         }
+        // The definition is remembered as of now, so the next call Claude
+        // Code makes is the one that proves it.
+        let layers = Layers::read(paths, &Paths::claude_managed_settings(), Path::new("/"));
+        sightings::first_seen(paths, self.name(), &layers.definition(), SystemTime::now());
         problems
     }
 
     fn checks(&self, paths: &Paths, cwd: &Path) -> Vec<Check> {
         let layers = Layers::read(paths, &Paths::claude_managed_settings(), cwd);
-        wiring_checks(paths, &layers)
+        wiring_checks(paths, &layers, SystemTime::now())
     }
 
     fn preflight(&self, paths: &Paths, cwd: &Path) -> Vec<Check> {
@@ -397,8 +407,10 @@ impl HarnessInstaller for Claude {
 mod tests {
     use super::*;
     use crate::service::healths::testing::scratch_paths;
+    use crate::state::sightings::testing::seen_at;
     use serde_json::json;
     use std::fs;
+    use std::time::Duration;
 
     fn layer(path: &str, settings: Value) -> Layer {
         Layer {
@@ -661,22 +673,72 @@ mod tests {
         fs::create_dir_all(paths.claude_settings_json().parent().unwrap()).unwrap();
         fs::write(paths.claude_settings_json(), wired().to_string()).unwrap();
         let read = || Layers::read(&paths, &[], Path::new("/"));
+        let now = SystemTime::now();
+        let a_minute_ago = now - Duration::from_secs(60);
 
-        let checks = wiring_checks(&paths, &read());
+        let checks = wiring_checks(&paths, &read(), a_minute_ago);
         assert_eq!(checks.len(), 2);
         assert_eq!(checks[1].id, "seen.claude");
         assert_eq!(checks[1].status, Status::Exposed);
         assert!(checks[1].summary.contains("has never called the guard"));
 
-        crate::state::sightings::record(&paths, Harness::Claude.name());
-        let checks = wiring_checks(&paths, &read());
+        seen_at(&paths, "claude", now);
+        let checks = wiring_checks(&paths, &read(), now);
         assert_eq!(checks[1].status, Status::Ok, "{}", checks[1].summary);
 
         // Wiring that is wrong is reported once, not twice.
         fs::write(paths.claude_settings_json(), "{}").unwrap();
-        let checks = wiring_checks(&paths, &read());
+        let checks = wiring_checks(&paths, &read(), now);
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].status, Status::Exposed);
+    }
+
+    #[test]
+    fn a_call_from_before_the_hooks_changed_proves_nothing_whatever_the_file_says() {
+        // A settings file that nix manages is a link into a read-only
+        // store, where every file carries the same time, long past. The
+        // hooks can change and the file's own time says nothing of it.
+        let paths = scratch_paths("claude-seen-store-file");
+        let settings = paths.claude_settings_json();
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let write_as_the_store_would = |value: &Value| {
+            fs::write(&settings, value.to_string()).unwrap();
+            fs::File::options()
+                .append(true)
+                .open(&settings)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+                .unwrap();
+        };
+        let read = || Layers::read(&paths, &[], Path::new("/"));
+        let now = SystemTime::now();
+        let ago = |secs: u64| now - Duration::from_secs(secs);
+
+        write_as_the_store_would(&wired());
+        wiring_checks(&paths, &read(), ago(120));
+        seen_at(&paths, "claude", ago(60));
+        assert_eq!(
+            wiring_checks(&paths, &read(), ago(50))[1].status,
+            Status::Ok
+        );
+
+        // A new generation, with a guard hook that reads differently.
+        let mut rewired = wired();
+        rewired["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = serde_json::json!(30);
+        write_as_the_store_would(&rewired);
+        let checks = wiring_checks(&paths, &read(), ago(10));
+        assert_eq!(checks[1].status, Status::Exposed);
+        assert!(
+            checks[1]
+                .summary
+                .contains("has not called the guard since its hooks last changed"),
+            "{}",
+            checks[1].summary
+        );
+
+        // The call that proves the new one comes after cerberus saw it.
+        seen_at(&paths, "claude", now);
+        assert_eq!(wiring_checks(&paths, &read(), now)[1].status, Status::Ok);
     }
 
     #[test]

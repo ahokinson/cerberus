@@ -20,6 +20,7 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 /// Which harness sent a hook event, read off the event itself, so `cerberus
 /// guard` needs no `--harness` flag and the identical command line works in
@@ -197,31 +198,33 @@ pub(crate) fn not_in_use(id: &'static str, name: &str) -> Check {
     Check::ok(None, id, format!("{name}: harness not in use"))
 }
 
+/// A harness's hook definition: the part of each of `layers` that decides
+/// whether the guard is called, one after the other.
+pub(crate) fn definition_of<'a>(layers: impl IntoIterator<Item = &'a Layer>) -> String {
+    layers
+        .into_iter()
+        .map(|layer| settings::definition(&layer.settings))
+        .collect()
+}
+
 /// `doctor`'s check that a harness calls the guard, not merely that its
-/// files say it should: whether a call from it has arrived since the hook
-/// definition in `files` last changed. See `state::sightings`.
+/// files say it should: whether a call from it has arrived since cerberus
+/// first saw its hooks read `definition`. See `state::sightings`.
 ///
-/// `how` is what a person does to prove it. `None` when none of `files`
-/// exists: there is no definition to prove, and the wiring check has
-/// already said so.
+/// `how` is what a person does to prove it. `now` is the moment a
+/// definition cerberus has not seen before is taken to have been first
+/// seen.
 pub(crate) fn seen_check(
     id: &'static str,
     name: &str,
     harness: Harness,
     paths: &Paths,
-    files: &[PathBuf],
+    definition: &str,
     how: &str,
-) -> Option<Check> {
-    let changed = files
-        .iter()
-        .filter_map(|file| fs::metadata(file).ok()?.modified().ok())
-        .max()?;
-    let text: String = files
-        .iter()
-        .map(|file| settings::definition(&Layer::read(file.clone()).settings))
-        .collect();
-    let since = sightings::in_place_since(paths, harness.name(), &text, changed);
-    Some(match sightings::last(paths, harness.name()) {
+    now: SystemTime,
+) -> Check {
+    let since = sightings::first_seen(paths, harness.name(), definition, now);
+    match sightings::last(paths, harness.name()) {
         Some(seen) if seen >= since => Check::ok(
             None,
             id,
@@ -239,7 +242,7 @@ pub(crate) fn seen_check(
             it does",
         )
         .fix(how),
-    })
+    }
 }
 
 /// `doctor`'s check for a harness wired through a plugin file or directory.
@@ -307,81 +310,84 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// A scratch tree with one hooks file in it, last written `age` ago.
-    fn hooks_file_written(name: &str, age: std::time::Duration) -> (Paths, PathBuf) {
-        let paths = crate::service::healths::testing::scratch_paths(name);
-        let file = paths.codex_hooks_json();
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(&file, r#"{"hooks":{"PreToolUse":[]}}"#).unwrap();
-        fs::File::options()
-            .append(true)
-            .open(&file)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() - age)
-            .unwrap();
-        (paths, file)
+    use crate::service::healths::testing::scratch_paths;
+    use crate::state::sightings::testing::seen_at;
+    use std::time::Duration;
+
+    /// A moment `secs` into a made-up day, so a test says what came first.
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs)
     }
 
-    fn seen(paths: &Paths, file: &Path) -> Option<Check> {
+    /// The check for Codex, whose hooks read `definition` at `now`.
+    fn seen(paths: &Paths, definition: &str, now: SystemTime) -> Check {
         seen_check(
             "seen.codex",
             "Codex",
             Harness::Codex,
             paths,
-            &[file.to_path_buf()],
+            definition,
             "trust the hook",
+            now,
         )
     }
 
     #[test]
-    fn a_harness_has_to_call_the_guard_after_its_hooks_last_changed() {
-        use std::time::Duration;
-        let (paths, file) = hooks_file_written("harness-seen", Duration::from_secs(60));
+    fn a_harness_has_to_call_the_guard_after_cerberus_first_saw_its_hooks() {
+        let paths = scratch_paths("harness-seen");
 
-        let never = seen(&paths, &file).unwrap();
+        let never = seen(&paths, "hooks v1", at(100));
         assert_eq!(never.status, Status::Exposed);
         assert!(never.summary.contains("has never called the guard"));
         assert_eq!(never.fix.as_deref(), Some("trust the hook"));
 
-        sightings::record(&paths, "codex");
-        let called = seen(&paths, &file).unwrap();
+        seen_at(&paths, "codex", at(200));
+        let called = seen(&paths, "hooks v1", at(300));
         assert_eq!(called.status, Status::Ok, "{}", called.summary);
 
         // The hooks change: the earlier call proves nothing about them.
-        fs::write(&file, r#"{"hooks":{"PreToolUse":[{"matcher":"*"}]}}"#).unwrap();
-        fs::File::options()
-            .append(true)
-            .open(&file)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
-            .unwrap();
-        let stale = seen(&paths, &file).unwrap();
+        let stale = seen(&paths, "hooks v2", at(400));
         assert_eq!(stale.status, Status::Exposed);
         assert!(stale.summary.contains("has not called the guard since"));
+
+        seen_at(&paths, "codex", at(500));
+        assert_eq!(seen(&paths, "hooks v2", at(600)).status, Status::Ok);
     }
 
     #[test]
-    fn an_edit_that_leaves_the_hooks_alone_asks_for_no_new_proof() {
-        use std::time::Duration;
-        let (paths, file) = hooks_file_written("harness-seen-unrelated", Duration::from_secs(60));
-        sightings::record(&paths, "codex");
-        assert_eq!(seen(&paths, &file).unwrap().status, Status::Ok);
-
-        // Rewritten later with the same hooks and some other setting.
-        fs::write(&file, r#"{"hooks":{"PreToolUse":[]},"model":"other"}"#).unwrap();
-        fs::File::options()
-            .append(true)
-            .open(&file)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
-            .unwrap();
-        assert_eq!(seen(&paths, &file).unwrap().status, Status::Ok);
+    fn hooks_that_still_read_the_same_ask_for_no_new_proof() {
+        let paths = scratch_paths("harness-seen-unchanged");
+        seen(&paths, "hooks v1", at(100));
+        seen_at(&paths, "codex", at(200));
+        // Looked at again much later, with nothing about the hooks changed.
+        assert_eq!(seen(&paths, "hooks v1", at(9_000)).status, Status::Ok);
     }
 
     #[test]
-    fn with_no_hooks_file_there_is_nothing_to_prove() {
-        let paths = crate::service::healths::testing::scratch_paths("harness-seen-nothing");
-        assert!(seen(&paths, &paths.codex_hooks_json()).is_none());
+    fn a_call_from_before_cerberus_saw_the_hooks_is_not_proof_of_them() {
+        // The call may have been made under whatever the hooks said before.
+        let paths = scratch_paths("harness-seen-too-early");
+        seen_at(&paths, "codex", at(100));
+        let check = seen(&paths, "hooks v1", at(200));
+        assert_eq!(check.status, Status::Exposed);
+        assert!(check.summary.contains("has not called the guard since"));
+    }
+
+    #[test]
+    fn a_definition_is_every_layers_hooks_and_nothing_else_in_them() {
+        let layer = |settings: Value| Layer {
+            path: PathBuf::from("/x/settings.json"),
+            settings,
+        };
+        let system = layer(serde_json::json!({ "hooks": { "PreToolUse": [] } }));
+        let user = layer(serde_json::json!({ "hooks": {}, "model": "a" }));
+        let retuned = layer(serde_json::json!({ "hooks": {}, "model": "b" }));
+        let rewired = layer(serde_json::json!({ "hooks": { "Stop": [] }, "model": "a" }));
+
+        let definition = definition_of([&system, &user]);
+        assert_eq!(definition, definition_of([&system, &retuned]));
+        assert_ne!(definition, definition_of([&system, &rewired]));
+        assert_ne!(definition, definition_of([&user]));
     }
 
     #[test]

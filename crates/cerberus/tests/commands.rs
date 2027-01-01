@@ -1718,6 +1718,49 @@ fn doctor_unattended_catches_a_codex_hook_that_is_wired_and_not_running() {
 }
 
 #[test]
+fn the_first_call_after_init_proves_the_hooks_init_wrote() {
+    if this_machine_has_a_system_layer() {
+        return;
+    }
+    // `init` remembers the hooks as it writes them, so nothing has to look
+    // at them again before the call that shows they fire.
+    let (sb, project) = wired_for("init-remembers", "codex", "codex-cli 0.180.0");
+    let from_codex =
+        r#"{"session_id":"s1","turn_id":"t1","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
+    assert!(
+        stdout(&sb.run_with_stdin(&["guard"], from_codex))
+            .trim()
+            .is_empty()
+    );
+    let report = json(&sb.run_in(&project, &["doctor", "--unattended=codex", "--json"]));
+    assert_eq!(check_named(&report, "seen.codex")["status"], "ok");
+
+    // Hooks that change under cerberus, as a file some other tool manages
+    // would, have to be seen and then called again. The call above does not
+    // carry over, whatever the file's own time says.
+    let hooks = sb.root.join("home/.codex/hooks.json");
+    let mut rewired: Value = serde_json::from_str(&read(&hooks)).unwrap();
+    rewired["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = serde_json::json!(30);
+    fs::write(&hooks, rewired.to_string()).unwrap();
+    let report = json(&sb.run_in(&project, &["doctor", "--unattended=codex", "--json"]));
+    let seen = check_named(&report, "seen.codex");
+    assert_eq!(seen["status"], "fail");
+    assert!(
+        seen["summary"]
+            .as_str()
+            .unwrap()
+            .contains("has not called the guard since its hooks last changed")
+    );
+    assert!(
+        stdout(&sb.run_with_stdin(&["guard"], from_codex))
+            .trim()
+            .is_empty()
+    );
+    let report = json(&sb.run_in(&project, &["doctor", "--unattended=codex", "--json"]));
+    assert_eq!(check_named(&report, "seen.codex")["status"], "ok");
+}
+
+#[test]
 fn doctor_unattended_refuses_a_harness_it_has_not_heard_of() {
     let sb = Sandbox::new("unattended-unknown");
     let out = sb.run(&["doctor", "--unattended=emacs"]);

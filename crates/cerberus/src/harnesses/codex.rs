@@ -1,13 +1,16 @@
 use super::{
-    Harness, Layer, Version, blocks_on_failure, in_and_above, not_in_use, seen_check, settings,
+    Harness, Layer, Version, blocks_on_failure, definition_of, in_and_above, not_in_use,
+    seen_check, settings,
 };
 use crate::config::Paths;
 use crate::domain::{Check, Status, str_field, tool_input_command, tool_name};
 use crate::ports::HarnessInstaller;
 use crate::process::command_exists;
+use crate::state::sightings;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// The first Codex release whose hook handlers accept `onFailure`.
 const ON_FAILURE_SINCE: Version = (0, 173, 0);
@@ -216,6 +219,10 @@ impl HarnessInstaller for Codex {
                 paths.codex_config_toml().display()
             ));
         }
+        // The definition is remembered as of now, so the next call Codex
+        // makes is the one that proves it has been trusted.
+        let layers = Layers::read(paths, &Paths::codex_system_hooks_json(), Path::new("/"));
+        sightings::first_seen(paths, self.name(), &layers.definition(), SystemTime::now());
         problems
     }
 
@@ -224,7 +231,7 @@ impl HarnessInstaller for Codex {
             return vec![not_in_use(HOOKS_ID, LABEL)];
         }
         let layers = Layers::read(paths, &Paths::codex_system_hooks_json(), cwd);
-        wiring_checks(paths, &layers)
+        wiring_checks(paths, &layers, SystemTime::now())
     }
 
     fn preflight(&self, paths: &Paths, cwd: &Path) -> Vec<Check> {
@@ -295,6 +302,12 @@ impl Layers {
             .as_ref()
             .filter(|layer| settings::guard_fault(&layer.settings).is_none())
     }
+
+    /// The hook definition Codex has in every directory: the system
+    /// level's and the user's.
+    fn definition(&self) -> String {
+        definition_of(self.system.iter().chain(std::iter::once(&self.user)))
+    }
 }
 
 /// Whether Codex is told to call the guard for every tool, with its hooks
@@ -349,24 +362,19 @@ fn hooks_check(layers: &Layers) -> Check {
 
 /// The wiring check, and then, once the wiring reads right, the check that
 /// Codex acts on it.
-fn wiring_checks(paths: &Paths, layers: &Layers) -> Vec<Check> {
+fn wiring_checks(paths: &Paths, layers: &Layers, now: SystemTime) -> Vec<Check> {
     let hooks = hooks_check(layers);
     let reads_right = hooks.status != Status::Exposed;
     let mut checks = vec![hooks];
     if reads_right {
-        let files: Vec<PathBuf> = layers
-            .system
-            .iter()
-            .chain(std::iter::once(&layers.user))
-            .map(|layer| layer.path.clone())
-            .collect();
-        checks.extend(seen_check(
+        checks.push(seen_check(
             "seen.codex",
             LABEL,
             Harness::Codex,
             paths,
-            &files,
+            &layers.definition(),
             SEEN_HOW,
+            now,
         ));
     }
     checks
@@ -794,7 +802,10 @@ mod tests {
             )
         };
 
-        let checks = wiring_checks(&paths, &read());
+        let now = SystemTime::now();
+        let a_minute_ago = now - std::time::Duration::from_secs(60);
+
+        let checks = wiring_checks(&paths, &read(), a_minute_ago);
         assert_eq!(checks.len(), 2);
         assert_eq!(checks[1].id, "seen.codex");
         assert_eq!(checks[1].status, Status::Exposed);
@@ -806,11 +817,11 @@ mod tests {
                 .contains("trust the hooks")
         );
 
-        crate::state::sightings::record(&paths, Harness::Codex.name());
-        assert_eq!(wiring_checks(&paths, &read())[1].status, Status::Ok);
+        crate::state::sightings::testing::seen_at(&paths, Harness::Codex.name(), now);
+        assert_eq!(wiring_checks(&paths, &read(), now)[1].status, Status::Ok);
 
         fs::write(paths.codex_hooks_json(), "{}").unwrap();
-        let checks = wiring_checks(&paths, &read());
+        let checks = wiring_checks(&paths, &read(), now);
         assert_eq!(checks.len(), 1, "wiring that is wrong is reported once");
     }
 
