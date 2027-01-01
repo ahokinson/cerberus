@@ -10,20 +10,20 @@
 { lib, stdenv, fetchurl, autoPatchelfHook }:
 
 let
-  version = "0.3.3";
+  version = "0.5.5";
 
   targets = {
     aarch64-darwin = {
       target = "aarch64-apple-darwin";
-      hash = "sha256-cg7UY30W/tkIwtJo/R2oVGMqFdWc50w9eJA8WpLMvBw=";
+      hash = "sha256-67chk6T3ilGrgE9FWg9PTgi3AtW1w4MXWMYiTXvhM2Y=";
     };
     x86_64-linux = {
       target = "x86_64-unknown-linux-gnu";
-      hash = "sha256-bNvjXo+cz0LnCtlbUByTzSGKwYIBw9+VjVT2ug2ZXOI=";
+      hash = "sha256-Zsn5jIEUZdj/mpz1id5LuKXnliMOZqE3Vv7LaXpCjDg=";
     };
     aarch64-linux = {
       target = "aarch64-unknown-linux-gnu";
-      hash = "sha256-x4QjMIMAOmoVM9ueu6MLGnu3zvqiOdtsoSFZizhMyho=";
+      hash = "sha256-57+yMS5LiBS1cph9GIv+F15L1A6mq9a3oW55PJuOy3o=";
     };
   };
 
@@ -43,8 +43,10 @@ stdenv.mkDerivation {
 
   nativeBuildInputs = lib.optional stdenv.hostPlatform.isLinux autoPatchelfHook;
 
-  # Rust release binaries dynamically link libgcc_s.so.1; autoPatchelfHook
-  # needs this in buildInputs to find and relink it.
+  # Releases up to 0.3 dynamically linked libgcc_s.so.1, which
+  # autoPatchelfHook needs in buildInputs to find and relink. 0.5.5 links
+  # only glibc's own libraries; this stays so moving the pin back still
+  # builds.
   buildInputs = lib.optional stdenv.hostPlatform.isLinux stdenv.cc.cc.lib;
 
   installPhase = ''

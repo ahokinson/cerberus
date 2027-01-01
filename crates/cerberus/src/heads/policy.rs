@@ -1,4 +1,5 @@
 use crate::config::Paths;
+use crate::domain::shell_command;
 use crate::heads::judgement::tool;
 use crate::ports::Verdict;
 use crate::process::{HEAD_DEADLINE, command_exists, run_to_exit};
@@ -124,8 +125,54 @@ fn annotated(paths: &Paths, cwd: &Path, input: &Value) -> Value {
             ANNOTATION.to_string(),
             json!({ "guard_paths": guard_paths }),
         );
+        complete(fields, input, cwd);
     }
     event
+}
+
+/// The envelope fields cupcake will not read an event without, and wants as
+/// strings, that a harness may have nothing to put in.
+const REQUIRED_STRINGS: [&str; 2] = ["session_id", "transcript_path"];
+
+/// The tool name a call is given when it names none and is read as a shell
+/// command (`domain::shell_command`), so cupcake routes it as one too.
+const SHELL_TOOL: &str = "Bash";
+
+/// Fills in what cupcake needs in order to read the event at all.
+///
+/// cupcake parses the event as Claude Code's own hook input. It refuses one
+/// whose `session_id`, `transcript_path` or `cwd` is missing or is not a
+/// string, and one with no `tool_name` or no `tool_input` (confirmed
+/// against 0.5.2, field by field). Claude Code always sends all five. The
+/// events cerberus builds for Cursor, and the ones its Hermes and opencode
+/// plugins send, carry no transcript path, and a session id can be null.
+///
+/// Left as they came, cupcake exits non-zero on every one of those. That
+/// used to be read as an allow, so the policy head never judged those
+/// harnesses' calls at all, and is now read as a head that could not
+/// evaluate, which would deny every one of them.
+///
+/// Nothing is invented here that a policy could act on: an empty string
+/// where the harness had nothing to say, the directory the call is being
+/// judged in, and the tool name cerberus itself reads the call as.
+fn complete(fields: &mut serde_json::Map<String, Value>, input: &Value, cwd: &Path) {
+    let is_string = |fields: &serde_json::Map<String, Value>, key: &str| {
+        fields.get(key).is_some_and(Value::is_string)
+    };
+    for key in REQUIRED_STRINGS {
+        if !is_string(fields, key) {
+            fields.insert(key.to_string(), json!(""));
+        }
+    }
+    if !is_string(fields, "cwd") {
+        fields.insert("cwd".to_string(), json!(cwd.to_string_lossy()));
+    }
+    if !is_string(fields, "tool_name") && shell_command(input).is_some() {
+        fields.insert("tool_name".to_string(), json!(SHELL_TOOL));
+    }
+    if !fields.contains_key("tool_input") {
+        fields.insert("tool_input".to_string(), json!({}));
+    }
 }
 
 /// The `policy` part of `guard`: policy evaluation via the `cupcake`
@@ -534,6 +581,91 @@ deny contains decision if {
             annotated_forged["cerberus"]["guard_paths"],
             json!([".claude/settings.json"])
         );
+    }
+
+    /// Paths for a machine that exists nowhere, for the tests that only
+    /// build the event.
+    fn nowhere() -> Paths {
+        let root = Path::new("/cerberus-policy-test/home/someone");
+        Paths {
+            state_home: root.join(".local/state"),
+            data_home: root.join(".local/share"),
+            config_home: root.join(".config"),
+            cache_home: root.join(".cache"),
+            home: root.to_path_buf(),
+        }
+    }
+
+    /// The five fields cupcake refuses an event without.
+    fn cupcake_can_read(event: &Value) -> bool {
+        ["session_id", "transcript_path", "cwd", "tool_name"]
+            .iter()
+            .all(|key| event[key].is_string())
+            && event.get("tool_input").is_some()
+    }
+
+    #[test]
+    fn an_event_from_claude_code_is_handed_over_as_it_came() {
+        let event = json!({
+            "session_id": "s1",
+            "transcript_path": "/home/someone/.claude/projects/x.jsonl",
+            "cwd": "/work/app",
+            "hook_event_name": "PreToolUse",
+            "permission_mode": "bypassPermissions",
+            "tool_name": "Bash",
+            "tool_input": { "command": "ls" },
+        });
+        let mut handed = annotated(&nowhere(), Path::new("/elsewhere"), &event);
+        assert!(cupcake_can_read(&handed));
+        handed.as_object_mut().unwrap().remove(ANNOTATION);
+        assert_eq!(handed, event, "nothing but the annotation was added");
+    }
+
+    #[test]
+    fn an_event_from_a_harness_with_less_to_say_is_completed_for_cupcake() {
+        // What cerberus builds from a Cursor shell hook: no transcript, and a
+        // session id that is null when Cursor sent none.
+        let cursor = crate::harnesses::cursor::to_canonical(&json!({
+            "hook_event_name": "beforeShellExecution",
+            "cwd": "/work/app",
+            "command": "ls",
+        }))
+        .unwrap();
+        assert!(!cupcake_can_read(&cursor), "{cursor}");
+
+        let handed = annotated(&nowhere(), Path::new("/work/app"), &cursor);
+        assert!(cupcake_can_read(&handed), "{handed}");
+        assert_eq!(handed["session_id"], "");
+        assert_eq!(handed["transcript_path"], "");
+        assert_eq!(handed["cwd"], "/work/app");
+        assert_eq!(handed["tool_input"]["command"], "ls");
+    }
+
+    #[test]
+    fn what_is_filled_in_is_what_the_call_is_being_judged_as() {
+        // No `cwd`, no `tool_name`, and a command: cerberus reads this as a
+        // shell call run from the directory it was given.
+        let bare = json!({ "tool_input": { "command": "ls" } });
+        let handed = annotated(&nowhere(), Path::new("/judged/here"), &bare);
+        assert!(cupcake_can_read(&handed), "{handed}");
+        assert_eq!(handed["cwd"], "/judged/here");
+        assert_eq!(handed["tool_name"], "Bash");
+
+        // No `tool_input` at all is an empty one.
+        let no_input = json!({ "session_id": "s", "cwd": "/w", "tool_name": "SomeTool" });
+        let handed = annotated(&nowhere(), Path::new("/w"), &no_input);
+        assert_eq!(handed["tool_input"], json!({}));
+        assert_eq!(handed["tool_name"], "SomeTool");
+    }
+
+    #[test]
+    fn a_call_that_names_no_tool_and_runs_no_command_is_left_for_cupcake_to_refuse() {
+        // There is nothing to read it as, and a call nobody can read is not
+        // one to let through.
+        let unreadable = json!({ "session_id": "s", "tool_input": { "file_path": "/w/a" } });
+        let handed = annotated(&nowhere(), Path::new("/w"), &unreadable);
+        assert!(handed.get("tool_name").is_none());
+        assert!(!cupcake_can_read(&handed));
     }
 
     #[test]

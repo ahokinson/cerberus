@@ -260,25 +260,36 @@ the same command at a terminal wouldn't need flagged the same way.
 ### The tiering trap — verify with `tirith check`, not `tirith rule test`
 
 Only one custom rule ships today, down from an earlier draft of three,
-because two of them turned out to never fire in production. The failure
-mode is easy to walk into: `tirith rule test --rule <id> --input '<cmd>'`
-evaluates a named rule directly and reports "fires" correctly — but that
-command is a rule-authoring aid, not equivalent to what `risk` actually
-runs. `risk` calls `tirith check`, and **`tirith check` only evaluates
-`custom_rules` once tirith's own built-in tier-1 detections have already
-escalated analysis past tier 1.** A pattern with no overlap in tirith's own
-~150 built-in categories (`tirith explain <rule-id>` lists them) never
-reaches tier 2/3 and so never gets checked against your rule at all,
-regardless of `paranoia`. `rm -rf`/`*-uninstall` commands survive because
-they already trip a built-in category on their own; a bare
-`claude --dangerously-skip-permissions` or `git commit --no-verify` does
-not trip anything and stayed silent even at `paranoia: 4`.
+because under tirith 0.3 two of them turned out to never fire in
+production. The failure mode is easy to walk into: `tirith rule test --rule
+<id> --input '<cmd>'` evaluates a named rule directly and reports "fires"
+correctly — but that command is a rule-authoring aid, not equivalent to
+what `risk` actually runs. `risk` calls `tirith check`, and **under tirith
+0.3, `tirith check` only evaluates `custom_rules` once tirith's own built-in
+tier-1 detections have already escalated analysis past tier 1.** A pattern
+with no overlap in tirith's own built-in categories (`tirith explain
+<rule-id>` lists them) never reaches tier 2/3 and so never gets checked
+against your rule at all, regardless of `paranoia`. `rm -rf`/`*-uninstall`
+commands survive because they already trip a built-in category on their
+own; a bare `claude --dangerously-skip-permissions` or `git commit
+--no-verify` does not trip anything and stayed silent even at `paranoia: 4`.
+
+tirith 0.5.5, the version cerberus pins in `nix/tirith.nix`, no longer does
+this. With any custom rule in the policy, every command is analysed through
+tier 3, and a rule fires whenever its pattern matches. That was confirmed
+the same way the trap was found: a rule matching only `zzz-inert-probe`
+blocks `echo zzz-inert-probe` under 0.5.5, and under 0.3.3 the same command
+is allowed at tier 1 with the rule never consulted.
+
+The check below stands on either version. A machine may run an older
+tirith than the pin, and `tirith rule test` still does not tell you what
+`check` will do.
 
 **Before trusting any new rule here, confirm it fires via the real path**:
 
 ```sh
 TIRITH_POLICY_ROOT=/path/to/dir/containing/.tirith \
-  tirith check --non-interactive --format json -- '<command>'
+  tirith check --non-interactive --no-daemon --format json -- '<command>'
 ```
 
 Check the output's `"action"` and `"findings"` — not `tirith rule test`'s

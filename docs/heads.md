@@ -86,7 +86,11 @@ scripts: git state, kubectl/terraform context, tokenizing.
 `policy` hands cupcake the hook event with one addition: under a `cerberus`
 key, which of the paths the call names are the guard's own files (see
 CERB-POL-004). A Rego policy cannot resolve a path, so cerberus does it
-first. The event is evaluated against a store cerberus owns outright at
+first. It also completes the envelope. cupcake refuses an event whose
+`session_id`, `transcript_path` or `cwd` is not a string, and Cursor, Hermes
+and opencode have no transcript path to send, so cerberus fills those in
+(empty, or the directory the call is judged in) where a harness left them
+out. The event is evaluated against a store cerberus owns outright at
 `${XDG_CONFIG_HOME:-$HOME/.config}/cerberus/cupcake/`, passed to
 `cupcake eval` via `--global-config`. cerberus's own policies live in its
 `policies/claude/cerberus/` directory there. The canonical `.rego` files
@@ -164,9 +168,9 @@ rather than fatal, so cerberus's own rules keep enforcing regardless.
 
 ## Verifying an injected rule actually fires
 
-The tiering trap below applies to **every** layer, not just cerberus's own,
-and it is the thing most likely to bite you: a rule can validate cleanly,
-install correctly, and still never run. A rule may therefore declare
+This applies to **every** layer, not just cerberus's own, and it is the
+thing most likely to bite you: a rule can validate cleanly, install
+correctly, and still never run. A rule may therefore declare
 `examples_bad:` — commands it is supposed to catch — and `cerberus source
 add`/`sync` runs each through the real `tirith check` against the real
 composed policy, warning about any rule that never fires:
@@ -180,25 +184,40 @@ Rules that declare no examples aren't reported — cerberus has no way to
 guess a command that ought to trip them — so declaring one is the difference
 between a rule you've checked and a rule you're hoping about.
 
-Only one custom rule ships in cerberus's base, not several — a hard-won
-constraint, not a
-choice. `tirith check` (what `risk` actually calls) only evaluates
-`custom_rules` once tirith's own built-in tier-1 detections have already
-escalated analysis past tier 1; a pattern with no overlap in tirith's own
-~150 built-in categories (an early draft targeted nested
-`--dangerously-skip-permissions` sessions and `git --no-verify`) never gets
-evaluated in production at all, even though `tirith rule test` reports it
-firing — that command tests a named rule directly, bypassing tirith's own
-tiering entirely, and is not equivalent to what `guard` actually runs.
-Verify any future addition here against real `tirith check` output, not
-just `tirith rule test`; see [CONTRIBUTING.md](../CONTRIBUTING.md).
+Only one custom rule ships in cerberus's base, not several. That began as a
+hard-won constraint, not a choice. Under tirith 0.3, `tirith check` (what
+`risk` actually calls) only evaluates `custom_rules` once tirith's own
+built-in tier-1 detections have already escalated analysis past tier 1; a
+pattern with no overlap in tirith's own built-in categories (an early draft
+targeted nested `--dangerously-skip-permissions` sessions and `git
+--no-verify`) never gets evaluated in production at all, even though `tirith
+rule test` reports it firing — that command tests a named rule directly,
+bypassing tirith's own tiering entirely, and is not equivalent to what
+`guard` actually runs.
+
+tirith 0.5.5, the version cerberus pins, no longer has that trap: with any
+custom rule in the policy every command is analysed through tier 3, and a
+rule fires whenever its pattern matches. A machine may still run an older
+tirith, and a rule can fail to fire for plainer reasons (a pattern that
+does not match its own examples, a severity that only warns), so verify any
+addition against real `tirith check` output, not just `tirith rule test`;
+see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 - **cerberus-guard-self-tamper**. Removing cerberus's, tirith's, or
-  cupcake's own configuration, or uninstalling their binaries. Survives
-  specifically because `rm -rf`/`*-uninstall` commands already trip one of
-  tirith's own built-in categories, escalating analysis regardless of
-  severity/paranoia filtering. Tirith-side counterpart to CERB-POL-004 —
-  this is `health`'s canary for the risk head's overlay content.
+  cupcake's own configuration, or uninstalling their binaries. It was
+  chosen to survive tirith 0.3's tiering: `rm -rf`/`*-uninstall` commands
+  already trip one of tirith's own built-in categories. Tirith-side
+  counterpart to CERB-POL-004 — this is `health`'s canary for the risk
+  head's overlay content.
+
+What `risk` takes from tirith is its exit code, corroborated by the verdict
+in its JSON. A block (exit 1) is a deny. A warning (exit 2) is let through,
+unless tirith's policy wants it acknowledged (`requires_approval`, which
+`strict_warn` and approval rules set), in which case it is put to a person.
+Exit 2 with no verdict printed is what tirith does with a command line it
+cannot parse, and that, like any other exit code, is a head that could not
+evaluate: the call is denied. `tirith check` runs with `--no-daemon`, so a
+verdict never depends on a tirith daemon that happens to be running.
 
 ## Counts, and the lockout
 

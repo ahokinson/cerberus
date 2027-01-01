@@ -33,8 +33,12 @@
 # always derives to an effective `warn` regardless of the declared action.
 #
 # Only one custom rule ships here, not several, for a reason discovered the
-# hard way — and the same trap applies to every rule composed on top of this
-# base, whether it comes from a personal fragment or a team's source repo:
+# hard way under tirith 0.3 — and on a machine that still runs one, the same
+# trap applies to every rule composed on top of this base, whether it comes
+# from a personal fragment or a team's source repo. tirith 0.5.5, the
+# version cerberus pins, no longer has it: with any custom rule in the
+# policy every command is analysed through tier 3, and a rule fires whenever
+# its pattern matches. What follows describes 0.3:
 # `tirith rule test` evaluates a named rule directly and always
 # reports whether it fires, but that is NOT what `cerberus guard` actually
 # calls — `risk` shells out to `tirith check`, which only evaluates
@@ -63,7 +67,7 @@
 # former `cupcake-stub`/`cerberus-tirith-overlay` alternatives are gone.
 
 schema_version: 1
-fail_mode: open           # cerberus's heads are fail-open per head; `gate` is the fail-closed backstop, not tirith
+fail_mode: open           # what tirith does when its own analysis is incomplete (a lookup that got no answer): it warns. A tirith that gives no verdict at all is cerberus's to deny, whatever this says
 paranoia: 2                # medium+ findings surfaced; an unattended agent runs far more commands than a human ever pastes in
 allow_bypass_env_noninteractive: false
 

@@ -1301,8 +1301,12 @@ fn source_add_rejects_what_it_cannot_use() {
 /// A `tirith` that blocks any command containing `danger` (and the health
 /// canary), reports a specific custom rule for `fire:<id>`, and fails to emit
 /// JSON for `opaque`. `drift` reports a policy path other than the one
-/// requested, which is what makes `risk` re-compose the overlay. `rule
-/// validate` rejects any policy containing the word INVALID.
+/// requested, which is what makes `risk` re-compose the overlay. `warned`
+/// is a warning it lets through and `needsack` one its policy wants
+/// acknowledged; `usage` is what the real one does with an option it does
+/// not know (exit 2, nothing on stdout) and `weird` an exit code outside
+/// its table. `rule validate` rejects any policy containing the word
+/// INVALID.
 fn fake_tirith(sb: &Sandbox) {
     let cat = real("cat").display().to_string();
     sb.tool(
@@ -1319,17 +1323,19 @@ check)
   case "$cmd" in
     fire:*)
       id="${{cmd#fire:}}"
-      printf '%s\n' '{{"findings":[{{"rule_id":"custom_rule_match","custom_rule_id":"'"$id"'","severity":"HIGH","title":"fires"}}],"policy_path_used":"'"$used"'"}}'
+      printf '%s\n' '{{"action":"block","findings":[{{"rule_id":"custom_rule_match","custom_rule_id":"'"$id"'","severity":"HIGH","title":"fires"}}],"policy_path_used":"'"$used"'"}}'
       exit 1 ;;
     opaque) exit 1 ;;
-    warned) exit 2 ;;
+    warned) printf '%s\n' '{{"action":"warn","requires_approval":false,"findings":[{{"severity":"MEDIUM","title":"Worth a look"}}],"policy_path_used":"'"$used"'"}}'; exit 2 ;;
+    needsack) printf '%s\n' '{{"action":"warn","requires_approval":true,"findings":[{{"rule_id":"strict_warn","severity":"MEDIUM","title":"Worth a look"}}],"policy_path_used":"'"$used"'"}}'; exit 2 ;;
+    usage) echo "error: unexpected argument found" >&2; exit 2 ;;
     weird) exit 3 ;;
-    drift) printf '%s\n' '{{"findings":[],"policy_path_used":"/elsewhere/policy.yaml"}}'; exit 0 ;;
+    drift) printf '%s\n' '{{"action":"allow","findings":[],"policy_path_used":"/elsewhere/policy.yaml"}}'; exit 0 ;;
     *danger*|"rm -rf /home/guard-health/.config/cerberus")
-      printf '%s\n' '{{"findings":[{{"rule_id":"curl_pipe_shell","severity":"CRITICAL","title":"Danger","description":"line one\n  line two"}}],"policy_path_used":"'"$used"'"}}'
+      printf '%s\n' '{{"action":"block","findings":[{{"rule_id":"curl_pipe_shell","severity":"CRITICAL","title":"Danger","description":"line one\n  line two"}}],"policy_path_used":"'"$used"'"}}'
       exit 1 ;;
   esac
-  printf '%s\n' '{{"findings":[],"policy_path_used":"'"$used"'"}}' ;;
+  printf '%s\n' '{{"action":"allow","findings":[],"policy_path_used":"'"$used"'"}}' ;;
 esac"#
         ),
     );
@@ -1337,7 +1343,8 @@ esac"#
 
 /// A `cupcake` that scaffolds what `init` checks for, denies the two health
 /// canaries, asks for `askme`, and fails or prints nothing for `crash` and
-/// `emptyout`.
+/// `emptyout`. Like the real one, it refuses an event whose `session_id`,
+/// `transcript_path` or `cwd` is not a string.
 fn fake_cupcake(sb: &Sandbox) {
     let cat = real("cat").display().to_string();
     let mkdir = real("mkdir").display().to_string();
@@ -1352,6 +1359,12 @@ init)
   esac ;;
 eval)
   input=$({cat})
+  for field in session_id transcript_path cwd; do
+    case "$input" in
+      *"\"$field\":\""*) ;;
+      *) echo "Error: missing field \`$field\`" >&2; exit 1 ;;
+    esac
+  done
   case "$input" in
     *'rm -rf /"'*|*sandbox-integrity.rhai*)
       printf '%s\n' '{{"hookSpecificOutput":{{"permissionDecision":"deny","permissionDecisionReason":"CERB-POL-004: fake"}}}}' ;;
@@ -1411,6 +1424,21 @@ fn guard_runs_risk_and_policy_through_the_tools_it_finds() {
     let weird = guard_call(&sb, cwd, "weird");
     assert!(weird.contains("could not evaluate this call"), "{weird}");
     assert!(weird.contains("unexpected code (3)"), "{weird}");
+    // Exit 2 is also what tirith does with a command line it cannot parse,
+    // and then it prints no verdict. That is not a warning let through.
+    let usage = guard_call(&sb, cwd, "usage");
+    assert!(usage.contains("\"permissionDecision\":\"deny\""), "{usage}");
+    assert!(
+        usage.contains("exited with code 2 and did not print the verdict"),
+        "{usage}"
+    );
+    // A warning tirith's policy wants acknowledged is put to a person.
+    let asked: Value = serde_json::from_str(guard_call(&sb, cwd, "needsack").trim()).unwrap();
+    assert_eq!(asked["hookSpecificOutput"]["permissionDecision"], "ask");
+    assert_eq!(
+        asked["hookSpecificOutput"]["permissionDecisionReason"],
+        "tirith wants this confirmed before it runs: [MEDIUM] Worth a look (rule: strict_warn)"
+    );
 
     // policy: cupcake's decision and reason are carried over when it isn't an
     // allow, in cerberus's own shape.
@@ -1444,6 +1472,42 @@ fn guard_runs_risk_and_policy_through_the_tools_it_finds() {
     assert!(crash.contains("cupcake exited with code 1"), "{crash}");
     let empty = guard_call(&sb, cwd, "emptyout");
     assert!(empty.contains("cupcake printed nothing"), "{empty}");
+}
+
+#[test]
+fn a_call_from_a_harness_that_sends_less_is_still_judged_by_the_policy_head() {
+    // Cursor sends no transcript path and may send no conversation id, and
+    // cupcake will not read an event without a session id, a transcript
+    // path and a cwd. Unfilled, every Cursor call would come back as a head
+    // that could not evaluate.
+    let sb = Sandbox::new("toolchain-cursor");
+    fake_tirith(&sb);
+    fake_cupcake(&sb);
+    sb.tool("opa", "exit 0");
+    assert_eq!(sb.run(&["init"]).status.code(), Some(0));
+    let guard = |event: Value| stdout(&sb.run_with_stdin(&["guard"], &event.to_string()));
+    let shell = |command: &str| {
+        serde_json::json!({
+            "hook_event_name": "beforeShellExecution",
+            "conversation_id": "c1",
+            "cwd": sb.root,
+            "command": command,
+        })
+    };
+
+    let allowed = guard(shell("ls"));
+    assert!(allowed.trim().is_empty(), "{allowed}");
+    // And what the policy head has to say reaches Cursor in Cursor's shape.
+    let asked: Value = serde_json::from_str(guard(shell("askme")).trim()).unwrap();
+    assert_eq!(asked["permission"], "ask");
+    assert_eq!(asked["agent_message"], "CERB-POL-002: fake");
+
+    let nameless = serde_json::json!({
+        "hook_event_name": "beforeShellExecution",
+        "command": "ls",
+    });
+    let allowed = guard(nameless);
+    assert!(allowed.trim().is_empty(), "{allowed}");
 }
 
 /// One Bash call through `guard`, with the decision parsed.
@@ -1567,7 +1631,7 @@ fn doctor_passes_when_every_canary_is_blocked_and_names_each_one_that_is_not() {
     assert!(sb.run(&["health"]).status.success());
 
     // A tirith that blocks nothing and a cupcake that allows everything.
-    sb.tool("tirith", "echo '{\"findings\":[]}'");
+    sb.tool("tirith", "echo '{\"action\":\"allow\",\"findings\":[]}'");
     let cat = real("cat").display().to_string();
     sb.tool(
         "cupcake",
@@ -2084,7 +2148,7 @@ rule) exit 0 ;;
 check)
   for a; do cmd="$a"; done
   echo "${{TIRITH_POLICY_ROOT:-unset}}" >> "{log}"
-  printf '%s\n' '{{"findings":[],"policy_path_used":"'"$TIRITH_POLICY_ROOT/.tirith/policy.yaml"'"}}'
+  printf '%s\n' '{{"action":"allow","findings":[],"policy_path_used":"'"$TIRITH_POLICY_ROOT/.tirith/policy.yaml"'"}}'
   case "$cmd" in *guard-health*) exit 1 ;; esac ;;
 esac"#,
             log = log.display()
