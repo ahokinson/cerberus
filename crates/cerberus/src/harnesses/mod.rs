@@ -11,12 +11,14 @@ pub mod hermes;
 pub mod opencode;
 pub mod settings;
 
+use crate::config::Paths;
 use crate::domain::Check;
 use crate::ports::HarnessInstaller;
 use crate::process::{PROBE_DEADLINE, run_with_deadline};
+use crate::state::sightings;
 use serde_json::Value;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Which harness sent a hook event, read off the event itself, so `cerberus
@@ -157,42 +159,97 @@ pub fn all() -> Vec<Box<dyn HarnessInstaller>> {
     ]
 }
 
-/// `doctor`'s check for a harness wired through a hooks file: warns when
-/// the guard or health hook is missing from it. Never degrades the guard.
-pub(crate) fn hooks_check(id: &'static str, name: &str, file: &Path, expected: bool) -> Check {
-    if !expected {
-        return Check::ok(None, id, format!("{name}: harness not in use"));
+/// One settings or hooks file a harness reads, parsed.
+#[derive(Clone, Debug)]
+pub(crate) struct Layer {
+    pub path: PathBuf,
+    /// `Null` for a file that is missing or does not parse: it wires
+    /// nothing and sets nothing.
+    pub settings: Value,
+}
+
+impl Layer {
+    pub(crate) fn read(path: PathBuf) -> Self {
+        let settings = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or(Value::Null);
+        Self { path, settings }
     }
-    let wired = |cmd: &str| {
-        fs::read_to_string(file)
-            .map(|text| text.contains(cmd))
-            .unwrap_or(false)
-    };
-    let missing: Vec<&str> = ["cerberus guard", "cerberus health"]
-        .into_iter()
-        .filter(|cmd| !wired(cmd))
+
+    /// [`Self::read`], for a file that is there. `None` for one that isn't.
+    pub(crate) fn existing(path: PathBuf) -> Option<Self> {
+        path.is_file().then(|| Self::read(path))
+    }
+}
+
+/// Every file named `relative` in `dir` and in each directory above it,
+/// nearest first: where a harness looks for a project's own settings.
+pub(crate) fn in_and_above(dir: &Path, relative: &[&str]) -> Vec<PathBuf> {
+    dir.ancestors()
+        .flat_map(|ancestor| relative.iter().map(move |name| ancestor.join(name)))
+        .filter(|file| file.is_file())
+        .collect()
+}
+
+/// `doctor`'s check for a harness nobody is expected to be running.
+pub(crate) fn not_in_use(id: &'static str, name: &str) -> Check {
+    Check::ok(None, id, format!("{name}: harness not in use"))
+}
+
+/// `doctor`'s check that a harness calls the guard, not merely that its
+/// files say it should: whether a call from it has arrived since the hook
+/// definition in `files` last changed. See `state::sightings`.
+///
+/// `how` is what a person does to prove it. `None` when none of `files`
+/// exists: there is no definition to prove, and the wiring check has
+/// already said so.
+pub(crate) fn seen_check(
+    id: &'static str,
+    name: &str,
+    harness: Harness,
+    paths: &Paths,
+    files: &[PathBuf],
+    how: &str,
+) -> Option<Check> {
+    let changed = files
+        .iter()
+        .filter_map(|file| fs::metadata(file).ok()?.modified().ok())
+        .max()?;
+    let text: String = files
+        .iter()
+        .map(|file| settings::definition(&Layer::read(file.clone()).settings))
         .collect();
-    if missing.is_empty() {
-        Check::ok(None, id, format!("{name}: guard and health hooks wired"))
-    } else {
-        Check::warn(
+    let since = sightings::in_place_since(paths, harness.name(), &text, changed);
+    Some(match sightings::last(paths, harness.name()) {
+        Some(seen) if seen >= since => Check::ok(
             None,
             id,
-            format!("{name}: no hook for `{}`", missing.join("`, `")),
+            format!("{name} has called the guard since its hooks last changed"),
+        ),
+        seen => Check::exposed(
+            id,
+            match seen {
+                Some(_) => format!("{name} has not called the guard since its hooks last changed"),
+                None => format!("{name} has never called the guard"),
+            },
         )
-        .detail(format!("checked {}", file.display()))
-        .fix("cerberus init")
-    }
+        .detail(
+            "a hooks file says what a harness was asked to run; only a call arriving shows that \
+            it does",
+        )
+        .fix(how),
+    })
 }
 
 /// `doctor`'s check for a harness wired through a plugin file or directory.
 pub(crate) fn plugin_check(id: &'static str, name: &str, expected: bool, file: &Path) -> Check {
     if !expected {
-        Check::ok(None, id, format!("{name}: harness not in use"))
+        not_in_use(id, name)
     } else if file.exists() {
         Check::ok(None, id, format!("{name} installed"))
     } else {
-        Check::warn(None, id, format!("{name} missing"))
+        Check::exposed(id, format!("{name} missing"))
             .detail(format!("expected {}", file.display()))
             .fix("cerberus init")
     }
@@ -204,22 +261,127 @@ mod tests {
     use crate::domain::Status;
 
     #[test]
-    fn hooks_check_warns_when_unwired_and_passes_when_wired() {
+    fn a_layer_that_is_missing_or_garbled_sets_nothing() {
         let dir =
-            std::env::temp_dir().join(format!("cerberus-harness-hooks-{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
+            std::env::temp_dir().join(format!("cerberus-harness-layer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
         let file = dir.join("settings.json");
 
-        assert_eq!(hooks_check("h", "x", &file, true).status, Status::Warn);
-        assert_eq!(hooks_check("h", "x", &file, false).status, Status::Ok);
+        assert!(Layer::existing(file.clone()).is_none());
+        assert_eq!(Layer::read(file.clone()).settings, Value::Null);
 
-        fs::write(
-            &file,
-            r#"{"command":"cerberus guard"} {"command":"cerberus health"}"#,
-        )
-        .unwrap();
-        assert_eq!(hooks_check("h", "x", &file, true).status, Status::Ok);
+        fs::write(&file, "{ not json").unwrap();
+        assert_eq!(Layer::existing(file.clone()).unwrap().settings, Value::Null);
+
+        fs::write(&file, r#"{"disableAllHooks":true}"#).unwrap();
+        let layer = Layer::existing(file.clone()).unwrap();
+        assert_eq!(layer.settings["disableAllHooks"], true);
+        assert_eq!(layer.path, file);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_files_are_found_in_the_directory_and_above_it_nearest_first() {
+        let root =
+            std::env::temp_dir().join(format!("cerberus-harness-above-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let inner = root.join("repo/crates/inner");
+        fs::create_dir_all(inner.join(".claude")).unwrap();
+        fs::create_dir_all(root.join("repo/.claude")).unwrap();
+        fs::write(inner.join(".claude/settings.json"), "{}").unwrap();
+        fs::write(root.join("repo/.claude/settings.local.json"), "{}").unwrap();
+
+        let found = in_and_above(
+            &inner,
+            &[".claude/settings.local.json", ".claude/settings.json"],
+        );
+        let under_root: Vec<&PathBuf> = found.iter().filter(|f| f.starts_with(&root)).collect();
+        assert_eq!(
+            under_root,
+            [
+                &inner.join(".claude/settings.json"),
+                &root.join("repo/.claude/settings.local.json"),
+            ]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A scratch tree with one hooks file in it, last written `age` ago.
+    fn hooks_file_written(name: &str, age: std::time::Duration) -> (Paths, PathBuf) {
+        let paths = crate::service::healths::testing::scratch_paths(name);
+        let file = paths.codex_hooks_json();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, r#"{"hooks":{"PreToolUse":[]}}"#).unwrap();
+        fs::File::options()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+        (paths, file)
+    }
+
+    fn seen(paths: &Paths, file: &Path) -> Option<Check> {
+        seen_check(
+            "seen.codex",
+            "Codex",
+            Harness::Codex,
+            paths,
+            &[file.to_path_buf()],
+            "trust the hook",
+        )
+    }
+
+    #[test]
+    fn a_harness_has_to_call_the_guard_after_its_hooks_last_changed() {
+        use std::time::Duration;
+        let (paths, file) = hooks_file_written("harness-seen", Duration::from_secs(60));
+
+        let never = seen(&paths, &file).unwrap();
+        assert_eq!(never.status, Status::Exposed);
+        assert!(never.summary.contains("has never called the guard"));
+        assert_eq!(never.fix.as_deref(), Some("trust the hook"));
+
+        sightings::record(&paths, "codex");
+        let called = seen(&paths, &file).unwrap();
+        assert_eq!(called.status, Status::Ok, "{}", called.summary);
+
+        // The hooks change: the earlier call proves nothing about them.
+        fs::write(&file, r#"{"hooks":{"PreToolUse":[{"matcher":"*"}]}}"#).unwrap();
+        fs::File::options()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        let stale = seen(&paths, &file).unwrap();
+        assert_eq!(stale.status, Status::Exposed);
+        assert!(stale.summary.contains("has not called the guard since"));
+    }
+
+    #[test]
+    fn an_edit_that_leaves_the_hooks_alone_asks_for_no_new_proof() {
+        use std::time::Duration;
+        let (paths, file) = hooks_file_written("harness-seen-unrelated", Duration::from_secs(60));
+        sightings::record(&paths, "codex");
+        assert_eq!(seen(&paths, &file).unwrap().status, Status::Ok);
+
+        // Rewritten later with the same hooks and some other setting.
+        fs::write(&file, r#"{"hooks":{"PreToolUse":[]},"model":"other"}"#).unwrap();
+        fs::File::options()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(seen(&paths, &file).unwrap().status, Status::Ok);
+    }
+
+    #[test]
+    fn with_no_hooks_file_there_is_nothing_to_prove() {
+        let paths = crate::service::healths::testing::scratch_paths("harness-seen-nothing");
+        assert!(seen(&paths, &paths.codex_hooks_json()).is_none());
     }
 
     #[test]
@@ -307,14 +469,14 @@ mod tests {
     }
 
     #[test]
-    fn plugin_check_warns_only_when_expected_and_missing() {
+    fn a_plugin_is_a_way_past_only_when_expected_and_missing() {
         let dir =
             std::env::temp_dir().join(format!("cerberus-harness-plugin-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let file = dir.join("plugin.ts");
 
         assert_eq!(plugin_check("p", "x", false, &file).status, Status::Ok);
-        assert_eq!(plugin_check("p", "x", true, &file).status, Status::Warn);
+        assert_eq!(plugin_check("p", "x", true, &file).status, Status::Exposed);
         fs::write(&file, "").unwrap();
         assert_eq!(plugin_check("p", "x", true, &file).status, Status::Ok);
         let _ = fs::remove_dir_all(&dir);

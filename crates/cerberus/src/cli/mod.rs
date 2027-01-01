@@ -4,6 +4,8 @@ mod sources;
 mod trust;
 
 use crate::config::Paths;
+use crate::harnesses;
+use crate::service::doctors::Unattended;
 use crate::service::{changes, doctors, gates, guards, healths, inits};
 use crate::state::violations;
 use args::{AuditCommand, SourceCommand};
@@ -68,10 +70,41 @@ enum Command {
     /// each result with the fix, and stores the result as the health record
     /// gate goes by. The record says healthy only when every check passes.
     /// Exits 1 while anything is still failing.
+    ///
+    /// With --unattended it also answers whether it is safe to leave an
+    /// agent running with nobody watching: the harness is calling the guard
+    /// for every tool, nothing switches its hook off, its sandbox is on,
+    /// and the agent is not started on top of the guard's own files. Any of
+    /// those failing exits 1 too, so this works as a preflight:
+    ///
+    ///   cerberus doctor --unattended=claude && claude ...
     Doctor {
         /// Print machine-readable JSON instead of text
         #[arg(long)]
         json: bool,
+        /// Also check that it is safe to walk away, for every harness in
+        /// use or for the one named (claude, codex, cursor, hermes, opencode)
+        #[arg(
+            long,
+            value_name = "HARNESS",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = EVERY_HARNESS
+        )]
+        unattended: Option<String>,
+    },
+    /// Print the hook entries that wire the guard into a harness
+    ///
+    /// For placing them by hand or from a declarative config, and for the
+    /// system-level file, which `cerberus init` does not write:
+    /// /Library/Application Support/ClaudeCode/managed-settings.json or
+    /// /etc/claude-code/managed-settings.json for Claude Code, and
+    /// /etc/codex/hooks.json for Codex. Hooks there cannot be switched off
+    /// by a user or project file, and Codex runs them without its trust
+    /// step.
+    Wiring {
+        /// claude, codex or cursor
+        harness: String,
     },
     /// Bootstrap config, rule scripts, and hook wiring
     ///
@@ -97,8 +130,9 @@ enum Command {
     /// as `[guard] max_denies` in config.toml allows (20 when it doesn't
     /// say). Every call in it is then denied. This forgets that session's
     /// deny counts, which lifts the lock. It needs a terminal: the agent
-    /// must not be the one to lift it. Look at what was denied first, with
-    /// `cerberus audit decisions`.
+    /// must not be the one to lift it. Look at what was denied first:
+    /// `cerberus violations <session>` has the counts, and `cerberus audit
+    /// decisions` has the calls when the decision record is on.
     Unlock {
         /// The session id, as the lockout message gives it
         session: String,
@@ -160,7 +194,7 @@ fn unlock(paths: &Paths, session: &str) -> i32 {
     if !at_a_terminal() {
         eprintln!(
             "cerberus unlock needs a terminal: lifting a session's lockout is a human's call. \
-             Run it yourself, after looking at what was denied (`cerberus audit decisions`)."
+             Run it yourself, after looking at what was denied (`cerberus violations {session}`)."
         );
         return 1;
     }
@@ -180,6 +214,72 @@ fn unlock(paths: &Paths, session: &str) -> i32 {
     }
 }
 
+/// What `--unattended` with no harness named stands for. Not a harness
+/// name: it has no `=` to be given with.
+const EVERY_HARNESS: &str = "";
+
+/// The exit code for a command line that names something cerberus does not
+/// know, the same one clap uses for a flag it does not know.
+const USAGE_ERROR: i32 = 2;
+
+/// What `doctor`'s `--unattended` flag asked for. `Err` is the message for
+/// a harness nobody has heard of.
+fn unattended(flag: Option<String>) -> Result<Unattended, String> {
+    let Some(harness) = flag else {
+        return Ok(Unattended::No);
+    };
+    if harness == EVERY_HARNESS {
+        return Ok(Unattended::Every);
+    }
+    let known: Vec<&str> = harnesses::all().iter().map(|h| h.name()).collect();
+    if known.contains(&harness.as_str()) {
+        Ok(Unattended::Only(harness))
+    } else {
+        Err(format!(
+            "unknown harness `{harness}`: --unattended takes one of {}",
+            known.join(", ")
+        ))
+    }
+}
+
+/// `cerberus doctor`.
+fn doctor(paths: &Paths, json: bool, flag: Option<String>) -> i32 {
+    match unattended(flag) {
+        Ok(unattended) => doctors::run(paths, json, &unattended),
+        Err(message) => {
+            eprintln!("{message}");
+            USAGE_ERROR
+        }
+    }
+}
+
+/// `cerberus wiring`: prints the hook entries for `harness`.
+fn wiring(harness: &str) -> i32 {
+    let installers = harnesses::all();
+    let entries = installers
+        .iter()
+        .find(|installer| installer.name() == harness)
+        .and_then(|installer| installer.wiring());
+    match entries {
+        Some(entries) => {
+            println!("{entries}");
+            0
+        }
+        None => {
+            let wired_by_hooks: Vec<&str> = installers
+                .iter()
+                .filter(|installer| installer.wiring().is_some())
+                .map(|installer| installer.name())
+                .collect();
+            eprintln!(
+                "no hook entries for `{harness}`: cerberus wiring takes one of {}",
+                wired_by_hooks.join(", ")
+            );
+            USAGE_ERROR
+        }
+    }
+}
+
 pub fn run() {
     let cli = Cli::parse();
     let paths = Paths::from_env();
@@ -188,7 +288,10 @@ pub fn run() {
         Command::Gate => gates::run(&paths),
         Command::Health => healths::run(&paths),
         Command::ConfigChange => std::process::exit(changes::run(&paths)),
-        Command::Doctor { json } => std::process::exit(doctors::run(&paths, json)),
+        Command::Doctor { json, unattended } => {
+            std::process::exit(doctor(&paths, json, unattended))
+        }
+        Command::Wiring { harness } => std::process::exit(wiring(&harness)),
         Command::Init => std::process::exit(inits::run(&paths)),
         Command::Violations { session } => match violations::read_counts(&paths, &session) {
             Ok(c) => println!(

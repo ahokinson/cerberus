@@ -91,6 +91,102 @@ pub fn disables_hooks(settings: &Value) -> bool {
     settings.get(DISABLE_ALL_HOOKS).and_then(Value::as_bool) == Some(true)
 }
 
+/// True if `settings` runs `cerberus health` on `SessionStart`.
+pub fn wires_health(settings: &Value) -> bool {
+    handlers(settings, "SessionStart")
+        .any(|hook| hook.get("command").and_then(Value::as_str) == Some(HEALTH_COMMAND))
+}
+
+/// True if `settings` has `cerberus config-change` vet settings reloads.
+pub fn vets_config_changes(settings: &Value) -> bool {
+    handlers(settings, CONFIG_CHANGE_EVENT)
+        .any(|hook| hook.get("command").and_then(Value::as_str) == Some(CONFIG_CHANGE_COMMAND))
+}
+
+/// The guard's own handlers in one `PreToolUse` entry.
+fn guard_handlers(entry: &Value) -> impl Iterator<Item = &Value> {
+    entry
+        .get("hooks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|hook| hook.get("command").and_then(Value::as_str) == Some(GUARD_COMMAND))
+}
+
+/// True if a hook entry fires for every tool. Claude Code and Codex both
+/// read `*`, an empty matcher, and no matcher at all that way.
+fn covers_every_tool(entry: &Value) -> bool {
+    match entry.get("matcher") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(matcher)) => matcher.is_empty() || matcher == GUARD_MATCHER,
+        Some(_) => false,
+    }
+}
+
+/// What is wrong with how `settings` wires `cerberus guard`, as a person
+/// would be told it. `None` means the guard is called for every tool, and a
+/// guard hook that fails blocks the call.
+///
+/// Finding the command somewhere in the file is not that. An entry whose
+/// matcher names a few tools leaves the rest unguarded, and one without
+/// `onFailure` lets a call through whenever the guard crashes, hangs or
+/// cannot start.
+pub fn guard_fault(settings: &Value) -> Option<String> {
+    let entries: Vec<&Value> = settings
+        .get("hooks")
+        .and_then(|hooks| hooks.get("PreToolUse"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|entry| guard_handlers(entry).next().is_some())
+        .collect();
+    if entries.is_empty() {
+        return Some(format!("no `{GUARD_COMMAND}` hook on PreToolUse"));
+    }
+    let for_every_tool: Vec<&Value> = entries
+        .into_iter()
+        .filter(|entry| covers_every_tool(entry))
+        .collect();
+    if for_every_tool.is_empty() {
+        return Some(format!(
+            "the `{GUARD_COMMAND}` hook does not fire for every tool (its matcher is not \
+            `{GUARD_MATCHER}`)"
+        ));
+    }
+    let blocks_on_failure = for_every_tool
+        .into_iter()
+        .flat_map(guard_handlers)
+        .any(|hook| hook.get(ON_FAILURE).and_then(Value::as_str) == Some(ON_FAILURE_BLOCK));
+    if blocks_on_failure {
+        None
+    } else {
+        Some(format!(
+            "the `{GUARD_COMMAND}` hook does not set `{ON_FAILURE}: \"{ON_FAILURE_BLOCK}\"`, so a \
+            guard that crashes, hangs or cannot start lets the call through"
+        ))
+    }
+}
+
+/// The part of `settings` that decides whether the guard is called: its
+/// hooks, and the switch that turns them all off. `state::sightings`
+/// remembers this text, to tell a change to the wiring from any other edit
+/// to the same file.
+pub fn definition(settings: &Value) -> String {
+    json!({
+        "hooks": settings.get("hooks"),
+        DISABLE_ALL_HOOKS: settings.get(DISABLE_ALL_HOOKS),
+    })
+    .to_string()
+}
+
+/// The hook entries `wiring` comes to, as a hooks file of their own: what
+/// someone who places the hooks by hand, or from a declarative config, puts
+/// in the file.
+pub fn entries(wiring: Wiring) -> String {
+    let (settings, _) = merge(json!({}), wiring);
+    serde_json::to_string_pretty(&settings).unwrap_or_default()
+}
+
 /// The handler that vets a settings reload. A hook that fails has vetted
 /// nothing, so where the harness knows `onFailure` a failure blocks the
 /// reload, the same as the guard hook.
@@ -688,5 +784,116 @@ mod tests {
         let pretooluse = merged["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(pretooluse.len(), 1);
         assert_eq!(pretooluse[0]["matcher"], "*");
+    }
+
+    /// One `PreToolUse` entry running the guard, with `matcher` and the
+    /// handler's extra keys as given.
+    fn guard_entry(matcher: Value, extra: Value) -> Value {
+        let mut hook = json!({ "type": "command", "command": "cerberus guard" });
+        for (key, value) in extra.as_object().unwrap() {
+            hook[key] = value.clone();
+        }
+        let mut entry = json!({ "hooks": [hook] });
+        if !matcher.is_null() {
+            entry["matcher"] = matcher;
+        }
+        json!({ "hooks": { "PreToolUse": [entry] } })
+    }
+
+    #[test]
+    fn what_init_writes_has_no_fault() {
+        let (merged, _) = merge(realistic_settings());
+        assert_eq!(guard_fault(&merged), None);
+        assert!(wires_health(&merged));
+        assert!(vets_config_changes(&merged));
+    }
+
+    #[test]
+    fn a_guard_hook_with_any_matcher_that_means_every_tool_has_no_fault() {
+        let blocks = json!({ "onFailure": "block" });
+        for matcher in [json!("*"), json!(""), Value::Null] {
+            let settings = guard_entry(matcher.clone(), blocks.clone());
+            assert_eq!(guard_fault(&settings), None, "{matcher}");
+        }
+    }
+
+    #[test]
+    fn a_missing_guard_hook_is_a_fault() {
+        for settings in [Value::Null, json!({}), realistic_settings()] {
+            assert_eq!(
+                guard_fault(&settings).as_deref(),
+                Some("no `cerberus guard` hook on PreToolUse"),
+                "{settings}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_guard_hook_that_names_some_tools_is_a_fault() {
+        let blocks = json!({ "onFailure": "block" });
+        for matcher in [json!("Bash|Write|Edit"), json!("Bash"), json!(["*"])] {
+            let fault = guard_fault(&guard_entry(matcher.clone(), blocks.clone())).unwrap();
+            assert!(
+                fault.contains("does not fire for every tool"),
+                "{matcher}: {fault}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_guard_hook_that_lets_a_failure_through_is_a_fault() {
+        for extra in [json!({}), json!({ "onFailure": "warn" })] {
+            let fault = guard_fault(&guard_entry(json!("*"), extra.clone())).unwrap();
+            assert!(
+                fault.contains("does not set `onFailure: \"block\"`"),
+                "{extra}: {fault}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_narrow_entry_that_blocks_does_not_vouch_for_a_wide_one_that_does_not() {
+        let settings = json!({ "hooks": { "PreToolUse": [
+            { "matcher": "Bash", "hooks": [
+                { "type": "command", "command": "cerberus guard", "onFailure": "block" }
+            ]},
+            { "matcher": "*", "hooks": [{ "type": "command", "command": "cerberus guard" }] },
+        ]}});
+        let fault = guard_fault(&settings).unwrap();
+        assert!(fault.contains("does not set `onFailure"), "{fault}");
+    }
+
+    #[test]
+    fn the_other_hooks_are_found_by_their_event_and_command() {
+        let health_only = json!({ "hooks": { "SessionStart": [
+            { "hooks": [{ "type": "command", "command": "cerberus health" }] }
+        ]}});
+        assert!(wires_health(&health_only));
+        assert!(!vets_config_changes(&health_only));
+        assert!(!wires_health(&json!({})));
+    }
+
+    #[test]
+    fn the_definition_is_the_hooks_and_the_switch_and_nothing_else() {
+        let (merged, _) = merge(json!({ "model": "opus" }));
+        let mut retuned = merged.clone();
+        retuned["model"] = json!("sonnet");
+        retuned["permissions"] = json!({ "deny": ["RemoteTrigger"] });
+        assert_eq!(definition(&merged), definition(&retuned));
+
+        let mut switched_off = merged.clone();
+        switched_off["disableAllHooks"] = json!(true);
+        assert_ne!(definition(&merged), definition(&switched_off));
+
+        let mut rewired = merged.clone();
+        rewired["hooks"]["PreToolUse"][0]["matcher"] = json!("Bash");
+        assert_ne!(definition(&merged), definition(&rewired));
+    }
+
+    #[test]
+    fn the_entries_to_place_by_hand_are_what_init_would_write_into_an_empty_file() {
+        let printed: Value = serde_json::from_str(&entries(CURRENT_CLAUDE)).unwrap();
+        assert_eq!(printed, merge(json!({})).0);
+        assert_eq!(guard_fault(&printed), None);
     }
 }

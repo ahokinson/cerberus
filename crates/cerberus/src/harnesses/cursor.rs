@@ -17,10 +17,10 @@
 //! remove-then-prepend dance `settings::merge` does, though it still
 //! prepends to keep cerberus first defensively.
 
-use super::hooks_check;
+use super::{Harness, Layer, not_in_use, seen_check};
 use crate::config::Paths;
-use crate::domain::Check;
 use crate::domain::permission_decision;
+use crate::domain::{Check, Status};
 use crate::harnesses::settings::{GUARD_COMMAND, array_entry, install_into};
 use crate::ports::HarnessInstaller;
 use serde_json::{Value, json};
@@ -141,6 +141,10 @@ pub fn install_hooks(hooks_path: &Path) -> io::Result<MergeReport> {
 pub struct Cursor;
 
 impl HarnessInstaller for Cursor {
+    fn name(&self) -> &'static str {
+        Harness::Cursor.name()
+    }
+
     fn detected(&self, paths: &Paths) -> bool {
         paths.home.join(".cursor").is_dir()
     }
@@ -179,14 +183,86 @@ impl HarnessInstaller for Cursor {
         }
     }
 
-    fn check(&self, paths: &Paths) -> Check {
-        hooks_check(
-            "hooks.cursor",
-            "Cursor hooks.json",
-            &paths.cursor_hooks_json(),
-            self.expected(paths),
-        )
+    fn checks(&self, paths: &Paths, _cwd: &Path) -> Vec<Check> {
+        if !self.expected(paths) {
+            return vec![not_in_use(HOOKS_ID, LABEL)];
+        }
+        let file = paths.cursor_hooks_json();
+        let hooks = hooks_check(&Layer::read(file.clone()));
+        let reads_right = hooks.status != Status::Exposed;
+        let mut checks = vec![hooks];
+        if reads_right {
+            checks.extend(seen_check(
+                "seen.cursor",
+                LABEL,
+                Harness::Cursor,
+                paths,
+                &[file],
+                SEEN_HOW,
+            ));
+        }
+        checks
     }
+
+    fn wiring(&self) -> Option<String> {
+        serde_json::to_string_pretty(&merge(json!({})).0).ok()
+    }
+
+    fn preflight(&self, paths: &Paths, _cwd: &Path) -> Vec<Check> {
+        if !self.expected(paths) {
+            return Vec::new();
+        }
+        vec![
+            Check::warn(
+                None,
+                "edits.cursor",
+                format!("{LABEL}: its file edits never reach the guard"),
+            )
+            .detail("Cursor has no hook that runs before a file edit, only one that runs after"),
+        ]
+    }
+}
+
+const LABEL: &str = "Cursor";
+const HOOKS_ID: &str = "hooks.cursor";
+const SEEN_HOW: &str =
+    "have Cursor's agent run one shell command, then run `cerberus doctor` again";
+
+/// Whether Cursor's `hooks.json` runs the guard on both events cerberus
+/// wires.
+fn hooks_check(layer: &Layer) -> Check {
+    let wired = |event: &str| {
+        layer
+            .settings
+            .get("hooks")
+            .and_then(|hooks| hooks.get(event))
+            .and_then(Value::as_array)
+            .is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|hook| hook.get("command").and_then(Value::as_str) == Some(GUARD_COMMAND))
+            })
+    };
+    let missing: Vec<&str> = [BEFORE_SHELL_EXECUTION, BEFORE_MCP_EXECUTION]
+        .into_iter()
+        .filter(|event| !wired(event))
+        .collect();
+    if missing.is_empty() {
+        return Check::ok(
+            None,
+            HOOKS_ID,
+            format!("{LABEL} hooks.json: guard hook wired"),
+        );
+    }
+    Check::exposed(
+        HOOKS_ID,
+        format!(
+            "{LABEL} hooks.json: no `{GUARD_COMMAND}` hook on {}",
+            missing.join(", ")
+        ),
+    )
+    .detail(format!("checked {}", layer.path.display()))
+    .fix("cerberus init")
 }
 
 #[cfg(test)]
@@ -319,5 +395,77 @@ mod tests {
             merged["hooks"]["afterFileEdit"][0]["command"],
             "./hooks/format.sh"
         );
+    }
+
+    fn layer(settings: Value) -> Layer {
+        Layer {
+            path: "/home/u/.cursor/hooks.json".into(),
+            settings,
+        }
+    }
+
+    #[test]
+    fn the_entries_to_place_by_hand_are_the_ones_the_check_accepts() {
+        let entries: Value = serde_json::from_str(&Cursor.wiring().unwrap()).unwrap();
+        assert_eq!(hooks_check(&layer(entries)).status, Status::Ok);
+        assert_eq!(Cursor.name(), "cursor");
+    }
+
+    #[test]
+    fn a_hooks_file_missing_the_guard_on_either_event_is_a_way_past() {
+        let unwired = hooks_check(&layer(Value::Null));
+        assert_eq!(unwired.status, Status::Exposed);
+        assert!(
+            unwired
+                .summary
+                .contains("on beforeShellExecution, beforeMCPExecution"),
+            "{}",
+            unwired.summary
+        );
+
+        let shell_only = json!({ "hooks": {
+            "beforeShellExecution": [{ "command": "cerberus guard" }],
+            "beforeMCPExecution": [{ "command": "./something-else.sh" }],
+        }});
+        let half = hooks_check(&layer(shell_only));
+        assert_eq!(half.status, Status::Exposed);
+        assert!(half.summary.ends_with("on beforeMCPExecution"));
+    }
+
+    fn cursor_tree(name: &str) -> Paths {
+        let paths = crate::service::healths::testing::scratch_paths(name);
+        std::fs::create_dir_all(paths.home.join(".cursor")).unwrap();
+        paths
+    }
+
+    #[test]
+    fn a_cursor_that_is_not_installed_is_not_checked() {
+        let paths = crate::service::healths::testing::scratch_paths("cursor-absent");
+        let checks = Cursor.checks(&paths, Path::new("/"));
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, Status::Ok);
+        assert!(checks[0].summary.contains("harness not in use"));
+        assert!(Cursor.preflight(&paths, Path::new("/")).is_empty());
+    }
+
+    #[test]
+    fn an_installed_cursor_is_checked_for_wiring_and_then_for_calls() {
+        let paths = cursor_tree("cursor-present");
+        let unwired = Cursor.checks(&paths, Path::new("/"));
+        assert_eq!(unwired.len(), 1);
+        assert_eq!(unwired[0].status, Status::Exposed);
+
+        install_hooks(&paths.cursor_hooks_json()).unwrap();
+        let wired = Cursor.checks(&paths, Path::new("/"));
+        assert_eq!(wired[0].status, Status::Ok);
+        assert_eq!(wired[1].id, "seen.cursor");
+        assert_eq!(wired[1].status, Status::Exposed);
+
+        crate::state::sightings::record(&paths, Harness::Cursor.name());
+        assert_eq!(Cursor.checks(&paths, Path::new("/"))[1].status, Status::Ok);
+
+        let preflight = Cursor.preflight(&paths, Path::new("/"));
+        assert_eq!(preflight[0].id, "edits.cursor");
+        assert_eq!(preflight[0].status, Status::Warn);
     }
 }

@@ -1543,6 +1543,233 @@ fn check_named(report: &Value, id: &str) -> Value {
         .clone()
 }
 
+/// True on a machine whose own system-level files wire or configure a
+/// harness. cerberus reads those at fixed paths that no test can redirect,
+/// and no build has a switch to make it read them from somewhere else, so
+/// on such a machine what `doctor` says about a harness is partly that
+/// machine's doing. The tests that assert it say so and stand down.
+fn this_machine_has_a_system_layer() -> bool {
+    let found = [
+        "/Library/Application Support/ClaudeCode/managed-settings.json",
+        "/etc/claude-code/managed-settings.json",
+        "/etc/codex/hooks.json",
+        "/etc/codex/requirements.toml",
+    ]
+    .into_iter()
+    .any(|file| Path::new(file).exists());
+    if found {
+        eprintln!("skipped: this machine has system-level harness settings");
+    }
+    found
+}
+
+/// A sandbox whose guard enforces, with a project directory to start an
+/// agent in, and the harness `bin` installed at `version` and wired by
+/// `init`.
+fn wired_for(name: &str, bin: &str, version: &str) -> (Sandbox, PathBuf) {
+    let sb = Sandbox::new(name);
+    sb.tool(bin, &format!("echo '{version}'"));
+    sb.judgement_only(true);
+    let project = sb.root.join("project");
+    fs::create_dir_all(&project).unwrap();
+    (sb, project)
+}
+
+/// Sets one key of a JSON settings file, leaving the rest as it was.
+fn set_in(file: &Path, key: &str, value: Value) {
+    let mut settings: Value = serde_json::from_str(&read(file)).unwrap();
+    settings[key] = value;
+    fs::write(file, settings.to_string()).unwrap();
+}
+
+#[test]
+fn doctor_unattended_is_the_preflight_for_walking_away_from_claude_code() {
+    if this_machine_has_a_system_layer() {
+        return;
+    }
+    let (sb, project) = wired_for("unattended-claude", "claude", "2.1.358 (Claude Code)");
+    let settings = sb.root.join("home/.claude/settings.json");
+    let preflight = |args: &[&str]| sb.run_in(&project, args);
+
+    // Wired, and so far only on paper: no call has arrived, and nothing
+    // switches Claude Code's sandbox on.
+    let first = preflight(&["doctor", "--unattended=claude", "--json"]);
+    assert_eq!(first.status.code(), Some(1));
+    let report = json(&first);
+    assert_eq!(report["healthy"], true, "the guard itself enforces");
+    assert_eq!(report["unattended"]["safe"], false);
+    assert_eq!(check_named(&report, "hooks.claude")["status"], "ok");
+    let seen = check_named(&report, "seen.claude");
+    assert_eq!(seen["status"], "fail");
+    assert!(
+        seen["summary"]
+            .as_str()
+            .unwrap()
+            .contains("never called the guard")
+    );
+    assert_eq!(check_named(&report, "sandbox.claude")["status"], "fail");
+    assert_eq!(check_named(&report, "workdir")["status"], "ok");
+
+    // The same machine is not degraded, and plain `doctor` says so.
+    let attended = preflight(&["doctor", "--json"]);
+    assert_eq!(attended.status.code(), Some(0));
+    assert!(json(&attended)["unattended"].is_null());
+    assert_eq!(
+        check_named(&json(&attended), "seen.claude")["status"],
+        "warn"
+    );
+
+    // One tool call, and the sandbox switched on. Writing the settings file
+    // again does not ask for the hook to be proven again, because its hooks
+    // read the same.
+    assert!(
+        stdout(&sb.run_with_stdin(&["guard"], BASH_LS))
+            .trim()
+            .is_empty()
+    );
+    set_in(&settings, "sandbox", serde_json::json!({ "enabled": true }));
+    let ready = preflight(&["doctor", "--unattended=claude"]);
+    let text = stdout(&ready);
+    assert_eq!(ready.status.code(), Some(0), "{text}");
+    assert!(text.contains("Safe to leave unattended"), "{text}");
+    assert!(text.contains("warn prompts.claude"), "{text}");
+    assert!(text.contains("warn cloud.claude"), "{text}");
+    assert!(text.contains("warn level.claude"), "{text}");
+    // No other harness is installed here, so asking about all of them
+    // comes to the same answer.
+    assert_eq!(
+        preflight(&["doctor", "--unattended"]).status.code(),
+        Some(0)
+    );
+
+    // A project file that switches hooks off outranks the user's.
+    let local = project.join(".claude/settings.local.json");
+    fs::create_dir_all(local.parent().unwrap()).unwrap();
+    fs::write(&local, r#"{"disableAllHooks":true}"#).unwrap();
+    let off = preflight(&["doctor", "--unattended=claude"]);
+    assert_eq!(off.status.code(), Some(1));
+    let text = stdout(&off);
+    assert!(text.contains("FAIL hooks.claude"), "{text}");
+    assert!(text.contains("sets `disableAllHooks: true`"), "{text}");
+    assert!(
+        text.contains("Not safe to leave unattended (1 problem marked FAIL above)."),
+        "{text}"
+    );
+    fs::remove_file(&local).unwrap();
+    assert_eq!(
+        preflight(&["doctor", "--unattended=claude"]).status.code(),
+        Some(0)
+    );
+
+    // Started where the guard's own files are, the sandbox protects none
+    // of them.
+    let over_the_guard = sb.run_in(&sb.root, &["doctor", "--unattended=claude", "--json"]);
+    assert_eq!(over_the_guard.status.code(), Some(1));
+    assert_eq!(
+        check_named(&json(&over_the_guard), "workdir")["status"],
+        "fail"
+    );
+}
+
+#[test]
+fn doctor_unattended_catches_a_codex_hook_that_is_wired_and_not_running() {
+    if this_machine_has_a_system_layer() {
+        return;
+    }
+    let (sb, project) = wired_for("unattended-codex", "codex", "codex-cli 0.180.0");
+    let preflight = |args: &[&str]| sb.run_in(&project, args);
+
+    // What an untrusted hook looks like from outside: the file is right and
+    // no call has come.
+    let untrusted = json(&preflight(&["doctor", "--unattended=codex", "--json"]));
+    assert_eq!(check_named(&untrusted, "hooks.codex")["status"], "ok");
+    let seen = check_named(&untrusted, "seen.codex");
+    assert_eq!(seen["status"], "fail");
+    assert!(seen["fix"].as_str().unwrap().contains("trust the hooks"));
+    assert_eq!(untrusted["unattended"]["safe"], false);
+
+    // Claude Code is not what was asked about, so it is a warning here.
+    assert_eq!(check_named(&untrusted, "hooks.claude")["status"], "warn");
+
+    // A call from Codex is the proof.
+    let from_codex =
+        r#"{"session_id":"s1","turn_id":"t1","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
+    assert!(
+        stdout(&sb.run_with_stdin(&["guard"], from_codex))
+            .trim()
+            .is_empty()
+    );
+    let trusted = preflight(&["doctor", "--unattended=codex"]);
+    let text = stdout(&trusted);
+    assert_eq!(trusted.status.code(), Some(0), "{text}");
+    assert!(text.contains("warn budget.codex"), "{text}");
+    assert!(text.contains("warn search.codex"), "{text}");
+    assert!(text.contains("warn level.codex"), "{text}");
+
+    // Its own config can still take the floor out.
+    let config = sb.root.join("home/.codex/config.toml");
+    fs::write(&config, "sandbox_mode = \"danger-full-access\"\n").unwrap();
+    let text = stdout(&preflight(&["doctor", "--unattended=codex"]));
+    assert!(text.contains("FAIL sandbox.codex"), "{text}");
+    fs::write(&config, "[features]\nhooks = false\n").unwrap();
+    let text = stdout(&preflight(&["doctor", "--unattended=codex"]));
+    assert!(text.contains("FAIL hooks.codex"), "{text}");
+    assert!(text.contains("`[features] hooks = false`"), "{text}");
+}
+
+#[test]
+fn doctor_unattended_refuses_a_harness_it_has_not_heard_of() {
+    let sb = Sandbox::new("unattended-unknown");
+    let out = sb.run(&["doctor", "--unattended=emacs"]);
+    assert_eq!(out.status.code(), Some(2));
+    let message = stderr(&out);
+    assert!(message.contains("unknown harness `emacs`"), "{message}");
+    assert!(
+        message.contains("claude, codex, cursor, hermes, opencode"),
+        "{message}"
+    );
+    assert!(
+        !sb.health_record().exists(),
+        "nothing ran, so nothing was recorded"
+    );
+}
+
+#[test]
+fn wiring_prints_the_hook_entries_to_place_by_hand() {
+    let sb = Sandbox::new("wiring");
+    let claude = json(&sb.run(&["wiring", "claude"]));
+    let guard = &claude["hooks"]["PreToolUse"][0];
+    assert_eq!(guard["matcher"], "*");
+    assert_eq!(guard["hooks"][0]["command"], "cerberus guard");
+    assert_eq!(guard["hooks"][0]["onFailure"], "block");
+    assert_eq!(
+        claude["hooks"]["ConfigChange"][0]["hooks"][0]["command"],
+        "cerberus config-change"
+    );
+
+    let codex = json(&sb.run(&["wiring", "codex"]));
+    assert_eq!(
+        codex["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"],
+        "block"
+    );
+    assert!(codex["hooks"].get("ConfigChange").is_none());
+
+    let cursor = json(&sb.run(&["wiring", "cursor"]));
+    assert_eq!(
+        cursor["hooks"]["beforeShellExecution"][0]["command"],
+        "cerberus guard"
+    );
+
+    // A harness wired by a plugin file has no entries to place.
+    let none = sb.run(&["wiring", "hermes"]);
+    assert_eq!(none.status.code(), Some(2));
+    assert!(stderr(&none).contains("takes one of claude, codex, cursor"));
+    assert!(
+        !sb.root.join("home/.claude").exists(),
+        "printing writes nothing"
+    );
+}
+
 const REPO_DENY: &str =
     r#"fn check(cmd, cwd, input) { if cmd.contains("boom") { "Blocked (REPO-001): boom" } }"#;
 

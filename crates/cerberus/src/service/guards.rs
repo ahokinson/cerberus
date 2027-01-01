@@ -11,6 +11,7 @@ use crate::ports::{HeadEvaluator, ToolCall, Verdict};
 use crate::service::gates;
 use crate::state::attestations;
 use crate::state::audits as audit;
+use crate::state::sightings;
 use crate::state::violations;
 use serde_json::Value;
 use std::io::Write;
@@ -106,8 +107,8 @@ fn locked_reason(session_id: &str, denied: u32) -> String {
         "Blocked: this session is locked. {denied} of its tool calls have been denied, which is \
         the limit, so every call is now denied whatever it is. Stop: do not retry, and do not \
         look for another way to do what was denied. End the loop, or set the goal to blocked, \
-        and report what was denied. A human can review it with `cerberus audit decisions` and \
-        lift this with `cerberus unlock {session_id}` in a terminal."
+        and report what was denied. A human can see the counts with `cerberus violations \
+        {session_id}`, and lift this with `cerberus unlock {session_id}` in a terminal."
     )
 }
 
@@ -158,6 +159,9 @@ fn decide(paths: &Paths, read_event: impl FnOnce() -> String) -> Option<String> 
         return Some(closed(&pretooluse_deny(UNREADABLE_EVENT)));
     };
     let harness = Harness::of(&parsed);
+    // Every call a harness makes is the proof that its hook fires, the
+    // calls that need no judging included.
+    sightings::record(paths, harness.name());
     let events = match harness.canonical(parsed) {
         Ok(events) => events,
         Err(why) => return harness.render(closed(&pretooluse_deny(&unreadable_call(&why)))),
@@ -506,6 +510,29 @@ mod tests {
         // Going on with the loop is not stopping it.
         let again = event("ScheduleWakeup", json!({ "delaySeconds": 600 }));
         assert!(decide(&paths, || again).is_some());
+    }
+
+    #[test]
+    fn every_call_a_harness_makes_is_noted_under_that_harness() {
+        let paths = healthy_paths("guards-sightings");
+        assert_eq!(sightings::last(&paths, "claude"), None);
+
+        // A call that needs no judging is still a call.
+        let read = event("Read", json!({ "file_path": "/work/notes.md" }));
+        assert_eq!(decide(&paths, || read), None);
+        assert!(sightings::last(&paths, "claude").is_some());
+        assert_eq!(sightings::last(&paths, "codex"), None);
+
+        let harmless = "*** Begin Patch\n*** Update File: src/main.rs\n@@\n-a\n+b\n*** End Patch";
+        assert_eq!(decide(&paths, || codex_patch(harmless)), None);
+        assert!(sightings::last(&paths, "codex").is_some());
+
+        // An event that cannot be read came from nobody in particular.
+        let unreadable = scratch_paths("guards-sightings-unreadable");
+        assert!(decide(&unreadable, String::new).is_some());
+        for harness in ["claude", "codex", "cursor"] {
+            assert_eq!(sightings::last(&unreadable, harness), None);
+        }
     }
 
     #[test]

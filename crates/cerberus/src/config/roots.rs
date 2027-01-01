@@ -348,13 +348,38 @@ impl Paths {
         self.home.join(".codex/hooks.json")
     }
 
-    /// Codex CLI's own config file. Codex's hooks are `Stage::UnderDevelopment`,
-    /// so writing `codex_hooks_json()` alone does nothing until
-    /// `[features] codex_hooks = true` is also set here; without it, hooks
-    /// are documented to be silent no-ops. See
-    /// `init::ensure_codex_hooks_enabled`.
+    /// Codex CLI's own config file. cerberus only reads it: for a
+    /// `[features]` line that switches hooks off
+    /// (`harnesses::codex::hooks_disabled_by`), and for the settings the
+    /// unattended preflight reports on.
     pub fn codex_config_toml(&self) -> PathBuf {
         self.home.join(".codex/config.toml")
+    }
+
+    /// Codex's system-level hooks file. Hooks there run without the trust
+    /// step a user-level hook needs.
+    pub fn codex_system_hooks_json() -> PathBuf {
+        PathBuf::from(CODEX_SYSTEM_HOOKS)
+    }
+
+    /// Codex's system-level requirements file, which pins settings a user's
+    /// own config cannot loosen.
+    pub fn codex_requirements_toml() -> PathBuf {
+        PathBuf::from(CODEX_SYSTEM_REQUIREMENTS)
+    }
+
+    /// The stamp `cerberus guard` touches each time `harness` calls it. See
+    /// `state::sightings`.
+    pub fn seen_file(&self, harness: &str) -> PathBuf {
+        self.state_dir().join("seen").join(harness)
+    }
+
+    /// What `harness`'s hook definition was when `doctor` last read it, and
+    /// since when. See `state::sightings`.
+    pub fn definition_file(&self, harness: &str) -> PathBuf {
+        self.state_dir()
+            .join("seen")
+            .join(format!("{harness}.definition.json"))
     }
 
     /// Cursor's global hooks file. Unlike Claude/Codex's shared shape,
@@ -478,10 +503,12 @@ const CLAUDE_MANAGED_SETTINGS: [&str; 2] = [
     "/Library/Application Support/ClaudeCode/managed-settings.json",
     "/etc/claude-code/managed-settings.json",
 ];
+const CODEX_SYSTEM_HOOKS: &str = "/etc/codex/hooks.json";
+const CODEX_SYSTEM_REQUIREMENTS: &str = "/etc/codex/requirements.toml";
 const CODEX_SYSTEM_FILES: [&str; 3] = [
-    "/etc/codex/hooks.json",
+    CODEX_SYSTEM_HOOKS,
     "/etc/codex/config.toml",
-    "/etc/codex/requirements.toml",
+    CODEX_SYSTEM_REQUIREMENTS,
 ];
 
 /// The harness files that wire or unwire the guard wherever they sit: in the
@@ -542,6 +569,11 @@ impl GuardPaths {
 
     pub fn home(&self) -> &Path {
         &self.home
+    }
+
+    /// The places the guard owns outright. See [`GuardPaths`].
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
     }
 
     /// True if `path`, as some tool or command wrote it, resolves to one of

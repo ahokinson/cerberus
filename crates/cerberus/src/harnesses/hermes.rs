@@ -24,6 +24,10 @@ fn write_hermes_plugin(dir: &Path) -> io::Result<usize> {
 pub struct Hermes;
 
 impl HarnessInstaller for Hermes {
+    fn name(&self) -> &'static str {
+        "hermes"
+    }
+
     fn detected(&self, _paths: &Paths) -> bool {
         command_exists("hermes")
     }
@@ -51,13 +55,13 @@ impl HarnessInstaller for Hermes {
         }
     }
 
-    fn check(&self, paths: &Paths) -> Check {
-        plugin_check(
+    fn checks(&self, paths: &Paths, _cwd: &Path) -> Vec<Check> {
+        vec![plugin_check(
             "plugin.hermes",
             "hermes plugin",
             self.expected(paths),
             &paths.hermes_plugin_dir(),
-        )
+        )]
     }
 }
 
